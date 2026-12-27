@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-test-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af
+      - name: Check
+        run: blood check
+      - name: Test
+        run: blood test
+      - name: Blood lint
+        run: blood lint
+      - name: Build binary
+        run: blood build --dev -o build/centrifuge
+      - name: Dogfood centrifuge summary & layout report
+        run: |
+          ./build/centrifuge --version
+          ./build/centrifuge --list-rules
+          set +e
+          output=$(./build/centrifuge --summary . 2>&1)
+          set -e
+          printf '%s\n' "$output"
+          {
+            echo "### centrifuge self-check"
+            echo '```text'
+            printf '%s\n' "$output" | tail -n 60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check formatting with blood-fmt
+        uses: uhvesta/blood-fmt@main
+        with:
+          mode: check
+          paths: .

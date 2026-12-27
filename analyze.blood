@@ -359,7 +359,17 @@ priv fn find_fn_body_brace(ctx: LintCtx, start: u64) -> u64 {
                 }
             }
             // Trait/service signature without a body stops at the next item keyword on a new line.
-            if tok.newlines_before > 0 && (w == "fn" || w == "pub" || w == "priv" || w == "struct" || w == "enum" || w == "trait" || w == "service" || w == "layer" || w == "impl" || w == "test") {
+            if tok.newlines_before > 0
+                && (w == "fn"
+                    || w == "pub"
+                    || w == "priv"
+                    || w == "struct"
+                    || w == "enum"
+                    || w == "trait"
+                    || w == "service"
+                    || w == "layer"
+                    || w == "impl"
+                    || w == "test") {
                 return NO_PAIR
             }
         }
@@ -654,7 +664,11 @@ priv fn walk_complexity(
                     let close = ctx.pair[nxt]
                     if close != NO_PAIR && close < hi {
                         let arms = count_top_arrows(ctx.tokens, ctx.pair, nxt + 1, close)
-                        st.cyclomatic += if arms > 0 { arms } else { 1 }
+                        st.cyclomatic += if arms > 0 {
+                            arms
+                        } else {
+                            1
+                        }
                         walk_complexity(ctx, f, nxt + 1, close, depth + 1, mut st)
                         i = close + 1
                         last_logic = 0
@@ -853,9 +867,7 @@ priv fn check_if_patterns(ctx: LintCtx, f: FnSpan, if_idx: u64, mut report: Repo
 
     // 3. Inline multi-branch `if ... { ... } else if ...` on a single line.
     let prev = prev_code(ctx.tokens, if_idx)
-    let is_else_if = prev != NO_PAIR
-        && ctx.tokens[prev].kind is .Ident
-        && ctx.tokens[prev].text(ctx.src) == "else"
+    let is_else_if = prev != NO_PAIR && ctx.tokens[prev].kind is .Ident && ctx.tokens[prev].text(ctx.src) == "else"
     if !is_else_if {
         let after = next_code(ctx.tokens, close)
         if after != NO_PAIR && ctx.tokens[after].kind is .Ident && ctx.tokens[after].text(ctx.src) == "else" {
@@ -908,7 +920,10 @@ priv fn check_if_patterns(ctx: LintCtx, f: FnSpan, if_idx: u64, mut report: Repo
     // 5. Collapsible `if a { if b { ... } }` with no `else` on either `if`.
     if !outer_has_else {
         let inner = next_code(ctx.tokens, brace)
-        if inner != NO_PAIR && inner < close && ctx.tokens[inner].kind is .Ident && ctx.tokens[inner].text(ctx.src) == "if" {
+        if inner != NO_PAIR
+            && inner < close
+            && ctx.tokens[inner].kind is .Ident
+            && ctx.tokens[inner].text(ctx.src) == "if" {
             let inner_brace = find_cond_brace(ctx, inner + 1, close)
             if inner_brace != NO_PAIR && inner_brace < close {
                 let inner_close = ctx.pair[inner_brace]
@@ -990,7 +1005,10 @@ priv fn find_if_chain_end(ctx: LintCtx, if_idx: u64, limit: u64) -> u64 {
         }
         last_close = c
         let after = next_code(ctx.tokens, c)
-        if after == NO_PAIR || after >= limit || !(ctx.tokens[after].kind is .Ident) || ctx.tokens[after].text(ctx.src) != "else" {
+        if after == NO_PAIR
+            || after >= limit
+            || !(ctx.tokens[after].kind is .Ident)
+            || ctx.tokens[after].text(ctx.src) != "else" {
             break
         }
         let ae = next_code(ctx.tokens, after)
@@ -1116,8 +1134,10 @@ priv fn check_bool_comparison(ctx: LintCtx, f: FnSpan, op_idx: u64, mut report: 
     if prev == NO_PAIR || next == NO_PAIR {
         return
     }
-    let lhs_bool = ctx.tokens[prev].kind is .Ident && (ctx.tokens[prev].text(ctx.src) == "true" || ctx.tokens[prev].text(ctx.src) == "false")
-    let rhs_bool = ctx.tokens[next].kind is .Ident && (ctx.tokens[next].text(ctx.src) == "true" || ctx.tokens[next].text(ctx.src) == "false")
+    let lhs_bool = ctx.tokens[prev].kind is .Ident
+        && (ctx.tokens[prev].text(ctx.src) == "true" || ctx.tokens[prev].text(ctx.src) == "false")
+    let rhs_bool = ctx.tokens[next].kind is .Ident
+        && (ctx.tokens[next].text(ctx.src) == "true" || ctx.tokens[next].text(ctx.src) == "false")
     if lhs_bool || rhs_bool {
         let lit = if rhs_bool { ctx.tokens[next].text(ctx.src) } else { ctx.tokens[prev].text(ctx.src) }
         let op = ctx.tokens[op_idx].text(ctx.src)
@@ -1274,8 +1294,10 @@ priv fn check_redundant_return(ctx: LintCtx, f: FnSpan, mut report: Report) {
                 new_stmt = false
             } else {
                 let prev = prev_code(ctx.tokens, i)
-                if prev != NO_PAIR && !(ctx.tokens[prev].kind is .Eq | .Plus | .Minus | .Star | .Slash | .AmpAmp | .PipePipe | .QuestionQuestion | .Comma | .Colon | .Dot) {
-                    if !(tok.kind is .AmpAmp | .PipePipe | .QuestionQuestion | .Dot) && !(tok.kind is .Ident && (tok.text(ctx.src) == "else" || tok.text(ctx.src) == "catch")) {
+                if prev != NO_PAIR
+                    && !(ctx.tokens[prev].kind is .Eq | .Plus | .Minus | .Star | .Slash | .AmpAmp | .PipePipe | .QuestionQuestion | .Comma | .Colon | .Dot) {
+                    if !(tok.kind is .AmpAmp | .PipePipe | .QuestionQuestion | .Dot)
+                        && !(tok.kind is .Ident && (tok.text(ctx.src) == "else" || tok.text(ctx.src) == "catch")) {
                         last_stmt_start = i
                     }
                 }
@@ -1290,7 +1312,9 @@ priv fn check_redundant_return(ctx: LintCtx, f: FnSpan, mut report: Report) {
         }
         i += 1
     }
-    if last_stmt_start != NO_PAIR && ctx.tokens[last_stmt_start].kind is .Ident && ctx.tokens[last_stmt_start].text(ctx.src) == "return" {
+    if last_stmt_start != NO_PAIR
+        && ctx.tokens[last_stmt_start].kind is .Ident
+        && ctx.tokens[last_stmt_start].text(ctx.src) == "return" {
         let nxt = next_code(ctx.tokens, last_stmt_start)
         if nxt != NO_PAIR && nxt < f.body_close && ctx.tokens[nxt].line == ctx.tokens[last_stmt_start].line {
             emit(
@@ -1475,7 +1499,12 @@ priv fn check_legacy_option_variants(ctx: LintCtx, mut report: Report) {
     let n = ctx.tokens.len()
     let i: u64 = 0
     while i + 5 < n {
-        if ctx.tokens[i].kind is .Ident && ctx.tokens[i + 1].kind is .Dot && ctx.tokens[i + 2].kind is .Ident && ctx.tokens[i + 3].kind is .LBrace && ctx.tokens[i + 4].kind is .Ident && ctx.tokens[i + 5].kind is .Colon {
+        if ctx.tokens[i].kind is .Ident
+            && ctx.tokens[i + 1].kind is .Dot
+            && ctx.tokens[i + 2].kind is .Ident
+            && ctx.tokens[i + 3].kind is .LBrace
+            && ctx.tokens[i + 4].kind is .Ident
+            && ctx.tokens[i + 5].kind is .Colon {
             let ty = ctx.tokens[i].text(ctx.src)
             let variant = ctx.tokens[i + 2].text(ctx.src)
             let field = ctx.tokens[i + 4].text(ctx.src)
@@ -1555,7 +1584,13 @@ priv fn has_preceding_doc_comment(tokens: [Token], pub_idx: u64) -> bool {
             continue
         }
         // Walk back over leading `@attr(...)` lines attached to this declaration.
-        if tok.kind is .RParen || tok.kind is .Ident || tok.kind is .At || tok.kind is .Comma || tok.kind is .Colon || tok.kind is .Dot || tok.kind is .String {
+        if tok.kind is .RParen
+            || tok.kind is .Ident
+            || tok.kind is .At
+            || tok.kind is .Comma
+            || tok.kind is .Colon
+            || tok.kind is .Dot
+            || tok.kind is .String {
             if tok.newlines_before >= 2 {
                 return false
             }
@@ -1618,8 +1653,10 @@ priv fn block_ends_with_exit(ctx: LintCtx, open: u64, close: u64) -> bool {
                 new_stmt = false
             } else {
                 let prev = prev_code(ctx.tokens, i)
-                if prev != NO_PAIR && !(ctx.tokens[prev].kind is .Eq | .Plus | .Minus | .Star | .Slash | .AmpAmp | .PipePipe | .QuestionQuestion | .Comma | .Colon | .Dot) {
-                    if !(tok.kind is .AmpAmp | .PipePipe | .QuestionQuestion | .Dot) && !(tok.kind is .Ident && (tok.text(ctx.src) == "else" || tok.text(ctx.src) == "catch")) {
+                if prev != NO_PAIR
+                    && !(ctx.tokens[prev].kind is .Eq | .Plus | .Minus | .Star | .Slash | .AmpAmp | .PipePipe | .QuestionQuestion | .Comma | .Colon | .Dot) {
+                    if !(tok.kind is .AmpAmp | .PipePipe | .QuestionQuestion | .Dot)
+                        && !(tok.kind is .Ident && (tok.text(ctx.src) == "else" || tok.text(ctx.src) == "catch")) {
                         last_start = i
                     }
                 }
@@ -1694,8 +1731,10 @@ priv fn check_block_tail_guard(
                 new_stmt = false
             } else {
                 let prev = prev_code(ctx.tokens, i)
-                if prev != NO_PAIR && !(ctx.tokens[prev].kind is .Eq | .Plus | .Minus | .Star | .Slash | .AmpAmp | .PipePipe | .QuestionQuestion | .Comma | .Colon | .Dot) {
-                    if !(tok.kind is .AmpAmp | .PipePipe | .QuestionQuestion | .Dot) && !(tok.kind is .Ident && (tok.text(ctx.src) == "else" || tok.text(ctx.src) == "catch")) {
+                if prev != NO_PAIR
+                    && !(ctx.tokens[prev].kind is .Eq | .Plus | .Minus | .Star | .Slash | .AmpAmp | .PipePipe | .QuestionQuestion | .Comma | .Colon | .Dot) {
+                    if !(tok.kind is .AmpAmp | .PipePipe | .QuestionQuestion | .Dot)
+                        && !(tok.kind is .Ident && (tok.text(ctx.src) == "else" || tok.text(ctx.src) == "catch")) {
                         last_stmt = i
                     }
                 }
@@ -1873,12 +1912,12 @@ priv fn check_style_decls(ctx: LintCtx, mut report: Report) {
             let w = tok.text(ctx.src)
             if w == "fn" || w == "struct" || w == "enum" || w == "trait" || w == "service" || w == "const" {
                 let prev = prev_code(ctx.tokens, i)
-                let has_vis = prev != NO_PAIR && ctx.tokens[prev].kind is .Ident && (
-                    ctx.tokens[prev].text(ctx.src) == "pub"
-                    || ctx.tokens[prev].text(ctx.src) == "priv"
-                    || ctx.tokens[prev].text(ctx.src) == "linear"
-                    || ctx.tokens[prev].text(ctx.src) == "extern"
-                )
+                let has_vis = prev != NO_PAIR
+                    && ctx.tokens[prev].kind is .Ident
+                    && (ctx.tokens[prev].text(ctx.src) == "pub"
+                        || ctx.tokens[prev].text(ctx.src) == "priv"
+                        || ctx.tokens[prev].text(ctx.src) == "linear"
+                        || ctx.tokens[prev].text(ctx.src) == "extern")
                 let nxt = next_code(ctx.tokens, i)
                 let is_decl = nxt != NO_PAIR && ctx.tokens[nxt].kind is .Ident
                 if is_decl {

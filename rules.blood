@@ -406,21 +406,51 @@ pub fn Config.effective_severity(cfg: Config, id: RuleId) -> Severity {
 pub fn Config.from_json(text: str) -> Config fails { std.json.Bad } {
     let cfg = Config.default()
     let c = std.json.Cursor.new(text)
-    if (try c.field("max_cyclomatic")).ok() is .Some(v) { cfg.max_cyclomatic = v.as_u64()? }
-    if (try c.field("max_cognitive")).ok() is .Some(v) { cfg.max_cognitive = v.as_u64()? }
-    if (try c.field("max_nesting")).ok() is .Some(v) { cfg.max_nesting = v.as_u64()? }
-    if (try c.field("max_arguments")).ok() is .Some(v) { cfg.max_arguments = v.as_u64()? }
-    if (try c.field("max_lines")).ok() is .Some(v) { cfg.max_lines = v.as_u64()? }
-    if (try c.field("max_boolean_ops")).ok() is .Some(v) { cfg.max_boolean_ops = v.as_u64()? }
-    if (try c.field("max_line_width")).ok() is .Some(v) { cfg.max_line_width = v.as_u64()? }
-    if (try c.field("max_inline_struct_fields")).ok() is .Some(v) { cfg.max_inline_struct_fields = v.as_u64()? }
-    if (try c.field("min_let_else_lines")).ok() is .Some(v) { cfg.min_let_else_lines = v.as_u64()? }
-    if (try c.field("min_guard_lines")).ok() is .Some(v) { cfg.min_guard_lines = v.as_u64()? }
-    if (try c.field("max_enum_variant_bytes")).ok() is .Some(v) { cfg.max_enum_variant_bytes = v.as_u64()? }
-    if (try c.field("enum_skew_ratio")).ok() is .Some(v) { cfg.enum_skew_ratio = v.as_u64()? }
-    if (try c.field("min_padding_savings")).ok() is .Some(v) { cfg.min_padding_savings = v.as_u64()? }
-    if (try c.field("pedantic")).ok() is .Some(v) { cfg.pedantic = v.as_bool()? }
-    if (try c.field("ignore_tests")).ok() is .Some(v) { cfg.ignore_tests = v.as_bool()? }
+    if (try c.field("max_cyclomatic")).ok() is .Some(v) {
+        cfg.max_cyclomatic = v.as_u64()?
+    }
+    if (try c.field("max_cognitive")).ok() is .Some(v) {
+        cfg.max_cognitive = v.as_u64()?
+    }
+    if (try c.field("max_nesting")).ok() is .Some(v) {
+        cfg.max_nesting = v.as_u64()?
+    }
+    if (try c.field("max_arguments")).ok() is .Some(v) {
+        cfg.max_arguments = v.as_u64()?
+    }
+    if (try c.field("max_lines")).ok() is .Some(v) {
+        cfg.max_lines = v.as_u64()?
+    }
+    if (try c.field("max_boolean_ops")).ok() is .Some(v) {
+        cfg.max_boolean_ops = v.as_u64()?
+    }
+    if (try c.field("max_line_width")).ok() is .Some(v) {
+        cfg.max_line_width = v.as_u64()?
+    }
+    if (try c.field("max_inline_struct_fields")).ok() is .Some(v) {
+        cfg.max_inline_struct_fields = v.as_u64()?
+    }
+    if (try c.field("min_let_else_lines")).ok() is .Some(v) {
+        cfg.min_let_else_lines = v.as_u64()?
+    }
+    if (try c.field("min_guard_lines")).ok() is .Some(v) {
+        cfg.min_guard_lines = v.as_u64()?
+    }
+    if (try c.field("max_enum_variant_bytes")).ok() is .Some(v) {
+        cfg.max_enum_variant_bytes = v.as_u64()?
+    }
+    if (try c.field("enum_skew_ratio")).ok() is .Some(v) {
+        cfg.enum_skew_ratio = v.as_u64()?
+    }
+    if (try c.field("min_padding_savings")).ok() is .Some(v) {
+        cfg.min_padding_savings = v.as_u64()?
+    }
+    if (try c.field("pedantic")).ok() is .Some(v) {
+        cfg.pedantic = v.as_bool()?
+    }
+    if (try c.field("ignore_tests")).ok() is .Some(v) {
+        cfg.ignore_tests = v.as_bool()?
+    }
     if (try c.field("allow")).ok() is .Some(arr) {
         let arr_cur = arr
         while arr_cur.next_elem()? is .Some(item) {
@@ -481,12 +511,13 @@ pub struct Report {
 /// Parsed inline suppressions (`// centrifuge: allow(rule)` and `// centrifuge: allow-file(rule)`).
 pub struct Suppressions {
     pub file_rules: Set<RuleId>
-    pub line_rules: Map<u64, Vec<RuleId>>
+    pub line_rules: Map < u64
+    Vec < RuleId >>
 }
 
 pub fn parse_suppressions(src: str, tokens: [Token]) -> Suppressions {
     let file_rules = Set.new<RuleId>()
-    let line_rules = Map.new<u64, Vec<RuleId>>()
+    let line_rules = Map.new < u64, Vec < RuleId >> ()
     for tok in tokens {
         if !(tok.kind is .LineComment) {
             continue
@@ -534,7 +565,7 @@ pub fn parse_suppressions(src: str, tokens: [Token]) -> Suppressions {
     Suppressions { file_rules, line_rules }
 }
 
-priv fn add_line_rules(mut m: Map<u64, Vec<RuleId>>, line: u64, rules: [RuleId]) {
+priv fn add_line_rules(mut m: Map < u64, Vec < RuleId >>, line: u64, rules: [RuleId]) {
     let existing = m.lookup(line) ?? []
     for r in rules {
         if !existing.contains(r) {

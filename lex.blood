@@ -395,29 +395,75 @@ priv fn lex_punct(bytes: [u8], i: u64) -> (TokKind, u64) {
     let b = bytes[i]
     let b1: u8 = if i + 1 < n { bytes[i + 1] } else { 0 }
     let b2: u8 = if i + 2 < n { bytes[i + 2] } else { 0 }
-    if b == '.' && b1 == '.' && b2 == '=' { return (.DotDotEq, 3) }
-    if b == '<' && b1 == '<' && b2 == '=' { return (.LtLtEq, 3) }
-    if b == '>' && b1 == '>' && b2 == '=' { return (.GtGtEq, 3) }
-    if b == '.' && b1 == '.' { return (.DotDot, 2) }
-    if b == '?' && b1 == '?' { return (.QuestionQuestion, 2) }
-    if b == '-' && b1 == '>' { return (.Arrow, 2) }
-    if b == '=' && b1 == '>' { return (.FatArrow, 2) }
-    if b == '=' && b1 == '=' { return (.EqEq, 2) }
-    if b == '!' && b1 == '=' { return (.NotEq, 2) }
-    if b == '<' && b1 == '=' { return (.LtEq, 2) }
-    if b == '>' && b1 == '=' { return (.GtEq, 2) }
-    if b == '<' && b1 == '<' { return (.LtLt, 2) }
-    if b == '>' && b1 == '>' { return (.GtGt, 2) }
-    if b == '&' && b1 == '&' { return (.AmpAmp, 2) }
-    if b == '|' && b1 == '|' { return (.PipePipe, 2) }
-    if b == '+' && b1 == '=' { return (.PlusEq, 2) }
-    if b == '-' && b1 == '=' { return (.MinusEq, 2) }
-    if b == '*' && b1 == '=' { return (.StarEq, 2) }
-    if b == '/' && b1 == '=' { return (.SlashEq, 2) }
-    if b == '%' && b1 == '=' { return (.PercentEq, 2) }
-    if b == '&' && b1 == '=' { return (.AmpEq, 2) }
-    if b == '|' && b1 == '=' { return (.PipeEq, 2) }
-    if b == '^' && b1 == '=' { return (.CaretEq, 2) }
+    if b == '.' && b1 == '.' && b2 == '=' {
+        return (.DotDotEq, 3)
+    }
+    if b == '<' && b1 == '<' && b2 == '=' {
+        return (.LtLtEq, 3)
+    }
+    if b == '>' && b1 == '>' && b2 == '=' {
+        return (.GtGtEq, 3)
+    }
+    if b == '.' && b1 == '.' {
+        return (.DotDot, 2)
+    }
+    if b == '?' && b1 == '?' {
+        return (.QuestionQuestion, 2)
+    }
+    if b == '-' && b1 == '>' {
+        return (.Arrow, 2)
+    }
+    if b == '=' && b1 == '>' {
+        return (.FatArrow, 2)
+    }
+    if b == '=' && b1 == '=' {
+        return (.EqEq, 2)
+    }
+    if b == '!' && b1 == '=' {
+        return (.NotEq, 2)
+    }
+    if b == '<' && b1 == '=' {
+        return (.LtEq, 2)
+    }
+    if b == '>' && b1 == '=' {
+        return (.GtEq, 2)
+    }
+    if b == '<' && b1 == '<' {
+        return (.LtLt, 2)
+    }
+    if b == '>' && b1 == '>' {
+        return (.GtGt, 2)
+    }
+    if b == '&' && b1 == '&' {
+        return (.AmpAmp, 2)
+    }
+    if b == '|' && b1 == '|' {
+        return (.PipePipe, 2)
+    }
+    if b == '+' && b1 == '=' {
+        return (.PlusEq, 2)
+    }
+    if b == '-' && b1 == '=' {
+        return (.MinusEq, 2)
+    }
+    if b == '*' && b1 == '=' {
+        return (.StarEq, 2)
+    }
+    if b == '/' && b1 == '=' {
+        return (.SlashEq, 2)
+    }
+    if b == '%' && b1 == '=' {
+        return (.PercentEq, 2)
+    }
+    if b == '&' && b1 == '=' {
+        return (.AmpEq, 2)
+    }
+    if b == '|' && b1 == '=' {
+        return (.PipeEq, 2)
+    }
+    if b == '^' && b1 == '=' {
+        return (.CaretEq, 2)
+    }
     let k: TokKind = match b {
         '(' => .LParen
         ')' => .RParen

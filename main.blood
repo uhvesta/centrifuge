@@ -24,26 +24,7 @@ priv struct CliOpts {
 }
 
 priv fn help_text() -> str {
-    "centrifuge 0.1.0 — Clippy-style complexity & readability linter for Blood\n\n"
-        .concat("Usage:\n")
-        .concat("  centrifuge [OPTIONS] [PATH...]\n\n")
-        .concat("Options:\n")
-        .concat("  --summary             Show top complexity hotspots and layout size tables\n")
-        .concat("  --layout              Show estimated enum & struct sizes and packing savings\n")
-        .concat("  --json                Emit machine-readable JSON diagnostics and metrics\n")
-        .concat("  --list-rules          List all built-in lint rules and defaults\n")
-        .concat("  --pedantic            Enable pedantic rules (magic_number, missing_pub_doc, unexplained_todo)\n")
-        .concat("  --strict              Exit 1 on advice as well as warnings\n")
-        .concat("  --no-tests            Skip `*_tests.blood` files and `test` blocks\n")
-        .concat("  --allow RULE          Disable a rule by code (repeatable)\n")
-        .concat("  --deny RULE           Promote a rule to warning (repeatable)\n")
-        .concat("  --max-cyclomatic N    Override cyclomatic complexity limit (default: 15)\n")
-        .concat("  --max-cognitive N     Override cognitive complexity limit (default: 15)\n")
-        .concat("  --max-nesting N       Override max control-flow nesting depth (default: 4)\n")
-        .concat("  --max-line-width N    Override readable line width limit (default: 120)\n")
-        .concat("  --config PATH         Path to centrifuge.json config file\n")
-        .concat("  -h, --help            Show this help message\n")
-        .concat("  -V, --version         Show version\n")
+    "centrifuge 0.1.0 — Clippy-style complexity & readability linter for Blood\n\n".concat("Usage:\n").concat("  centrifuge [OPTIONS] [PATH...]\n\n").concat("Options:\n").concat("  --summary             Show top complexity hotspots and layout size tables\n").concat("  --layout              Show estimated enum & struct sizes and packing savings\n").concat("  --json                Emit machine-readable JSON diagnostics and metrics\n").concat("  --list-rules          List all built-in lint rules and defaults\n").concat("  --pedantic            Enable pedantic rules (magic_number, missing_pub_doc, unexplained_todo)\n").concat("  --strict              Exit 1 on advice as well as warnings\n").concat("  --no-tests            Skip `*_tests.blood` files and `test` blocks\n").concat("  --allow RULE          Disable a rule by code (repeatable)\n").concat("  --deny RULE           Promote a rule to warning (repeatable)\n").concat("  --max-cyclomatic N    Override cyclomatic complexity limit (default: 15)\n").concat("  --max-cognitive N     Override cognitive complexity limit (default: 15)\n").concat("  --max-nesting N       Override max control-flow nesting depth (default: 4)\n").concat("  --max-line-width N    Override readable line width limit (default: 120)\n").concat("  --config PATH         Path to centrifuge.json config file\n").concat("  -h, --help            Show this help message\n").concat("  -V, --version         Show version\n")
 }
 
 priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
@@ -86,13 +67,15 @@ priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
                 return .Err("missing number after --max-cyclomatic")
             }
             i += 1
-            opts.max_cyclomatic = (try std.num.parse_u64(args[i])).ok() ?? return .Err("invalid --max-cyclomatic: ${args[i]}")
+            opts.max_cyclomatic = (try std.num.parse_u64(args[i])).ok()
+                ?? return .Err("invalid --max-cyclomatic: ${args[i]}")
         } else if a == "--max-cognitive" {
             if i + 1 >= args.len() {
                 return .Err("missing number after --max-cognitive")
             }
             i += 1
-            opts.max_cognitive = (try std.num.parse_u64(args[i])).ok() ?? return .Err("invalid --max-cognitive: ${args[i]}")
+            opts.max_cognitive = (try std.num.parse_u64(args[i])).ok()
+                ?? return .Err("invalid --max-cognitive: ${args[i]}")
         } else if a == "--max-nesting" {
             if i + 1 >= args.len() {
                 return .Err("missing number after --max-nesting")
@@ -104,7 +87,8 @@ priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
                 return .Err("missing number after --max-line-width")
             }
             i += 1
-            opts.max_line_width = (try std.num.parse_u64(args[i])).ok() ?? return .Err("invalid --max-line-width: ${args[i]}")
+            opts.max_line_width = (try std.num.parse_u64(args[i])).ok()
+                ?? return .Err("invalid --max-line-width: ${args[i]}")
         } else if a == "--config" {
             if i + 1 >= args.len() {
                 return .Err("missing path after --config")

@@ -93,6 +93,17 @@ pub fn hot_loop() { ... }
 // centrifuge: allow-file(dense_line)
 ```
 
+## GitHub Action
+
+Use `uhvesta/centrifuge` directly in any Blood repository's CI workflow (after `setup-blood`):
+
+```yaml
+- uses: uhvesta/centrifuge@main
+  with:
+    args: --summary .
+    fail-on-warnings: true   # set false for advisory complexity & layout step summaries
+```
+
 ## Testing
 
 ```sh

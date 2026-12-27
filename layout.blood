@@ -276,7 +276,8 @@ pub fn analyze_layouts(
         let boxed_size = if second_size > 8 { second_size + 8 } else { 16 }
 
         if enum_layout.size >= 32 {
-            let detail = if max_v_size >= cfg.max_enum_variant_bytes && max_v_size >= (if median < 8 { 8 } else { median }) * cfg.enum_skew_ratio {
+            let detail = if max_v_size >= cfg.max_enum_variant_bytes
+                && max_v_size >= (if median < 8 { 8 } else { median }) * cfg.enum_skew_ratio {
                 "largest variant `.${max_v_name}` is ~${max_v_size}B (median ~${median}B); `Box<...>` shrinks enum to ~${boxed_size}B"
             } else {
                 "largest variant `.${max_v_name}` is ~${max_v_size}B (median ~${median}B)"
@@ -294,8 +295,14 @@ pub fn analyze_layouts(
 
         let baseline = if median < 8 { 8 } else { median }
         if max_v_size >= cfg.max_enum_variant_bytes && max_v_size >= baseline * cfg.enum_skew_ratio {
-            if cfg.is_enabled(.LargeEnumVariant) && !sup.allows(.LargeEnumVariant, max_v_line) && !sup.allows(.LargeEnumVariant, e.line) {
-                let excerpt = if max_v_line > 0 && max_v_line <= lines.len() { lines[max_v_line - 1].clone() } else { "" }
+            if cfg.is_enabled(.LargeEnumVariant)
+                && !sup.allows(.LargeEnumVariant, max_v_line)
+                && !sup.allows(.LargeEnumVariant, e.line) {
+                let excerpt = if max_v_line > 0 && max_v_line <= lines.len() {
+                    lines[max_v_line - 1].clone()
+                } else {
+                    ""
+                }
                 report.findings.push(Finding {
                     rule: .LargeEnumVariant
                     severity: cfg.effective_severity(.LargeEnumVariant)
@@ -418,7 +425,19 @@ priv fn estimate_type_layout(
     if leaf == "u32" || leaf == "i32" || leaf == "f32" {
         return TypeLayout { size: 4, align: 4 }
     }
-    if leaf == "u64" || leaf == "i64" || leaf == "f64" || leaf == "Duration" || leaf == "Instant" || leaf == "NonZeroU64" || leaf == "Ptr" || leaf == "MutPtr" || leaf == "CFn" || leaf == "Shared" || leaf == "Channel" || leaf == "Atomic" || leaf == "Box" {
+    if leaf == "u64"
+        || leaf == "i64"
+        || leaf == "f64"
+        || leaf == "Duration"
+        || leaf == "Instant"
+        || leaf == "NonZeroU64"
+        || leaf == "Ptr"
+        || leaf == "MutPtr"
+        || leaf == "CFn"
+        || leaf == "Shared"
+        || leaf == "Channel"
+        || leaf == "Atomic"
+        || leaf == "Box" {
         return TypeLayout { size: 8, align: 8 }
     }
     if leaf == "u128" || leaf == "i128" {
@@ -437,8 +456,16 @@ priv fn estimate_type_layout(
                 let inner = estimate_type_layout(src, tokens, pair, known, j + 1, gt)
                 // Niched pointers/buffers/NonZero stay the same size; others add tag + align.
                 let inner_tok = next_code(tokens, j)
-                let inner_name = if inner_tok != NO_PAIR && tokens[inner_tok].kind is .Ident { tokens[inner_tok].text(src).to_owned() } else { "" }
-                if inner_name == "Box" || inner_name == "NonZeroU64" || inner_name == "NonMaxU32" || inner_name == "Ptr" || inner_name == "MutPtr" {
+                let inner_name = if inner_tok != NO_PAIR && tokens[inner_tok].kind is .Ident {
+                    tokens[inner_tok].text(src).to_owned()
+                } else {
+                    ""
+                }
+                if inner_name == "Box"
+                    || inner_name == "NonZeroU64"
+                    || inner_name == "NonMaxU32"
+                    || inner_name == "Ptr"
+                    || inner_name == "MutPtr" {
                     return inner
                 }
                 let tag_a = if inner.align == 0 { 1 } else { inner.align }
@@ -456,8 +483,12 @@ priv fn estimate_type_layout(
                 let max_a: u64 = 1
                 for (plo, phi) in parts {
                     let pl = estimate_type_layout(src, tokens, pair, known, plo, phi)
-                    if pl.size > max_s { max_s = pl.size }
-                    if pl.align > max_a { max_a = pl.align }
+                    if pl.size > max_s {
+                        max_s = pl.size
+                    }
+                    if pl.align > max_a {
+                        max_a = pl.align
+                    }
                 }
                 return TypeLayout { size: align_up(max_s + 1, max_a), align: max_a }
             }
@@ -660,7 +691,11 @@ priv fn parse_struct_fields(src: str, tokens: [Token], pair: [u64], lo: u64, hi:
             if colon != NO_PAIR && colon < hi && tokens[colon].kind is .Colon {
                 let ty_lo = colon + 1
                 let ty_hi = find_field_type_end(tokens, pair, ty_lo, hi)
-                out.push(StructFieldSpec { name: w.to_owned(), ty_lo, ty_hi })
+                out.push(StructFieldSpec {
+                    name: w.to_owned()
+                    ty_lo
+                    ty_hi
+                })
                 // Advance past optional `,` or `= default_expr` without skipping the next line's field.
                 if ty_hi < hi && tokens[ty_hi].kind is .Comma {
                     i = ty_hi + 1

@@ -1,0 +1,62 @@
+name: centrifuge
+description: Build, cache, and run centrifuge (Clippy-style complexity, early-return, layout-packing, and Blood style linter) in GitHub Actions.
+inputs:
+  args:
+    description: "Arguments passed to centrifuge (e.g. `--summary .`, `--strict --no-tests .`)."
+    required: false
+    default: --summary .
+  fail-on-warnings:
+    description: "Whether to fail the workflow step when centrifuge reports warnings (`true` or `false`)."
+    required: false
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - name: Compute centrifuge cache key
+      id: key
+      shell: bash
+      run: |
+        set -euo pipefail
+        blood_ver=$(blood --version | awk '{print $2}')
+        action_sha=$(git -C "${{ github.action_path }}" rev-parse HEAD 2>/dev/null || echo "local")
+        echo "cache_key=centrifuge-v1-${{ runner.os }}-${blood_ver}-${action_sha}" >> "$GITHUB_OUTPUT"
+
+    - name: Cache centrifuge binary
+      id: cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ~/.cache/centrifuge-bin
+        key: ${{ steps.key.outputs.cache_key }}
+
+    - name: Build centrifuge
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.cache/centrifuge-bin"
+        (cd "${{ github.action_path }}" && blood build --dev -o "$HOME/.cache/centrifuge-bin/centrifuge")
+
+    - name: Run centrifuge
+      shell: bash
+      env:
+        CENTRIFUGE_ARGS: ${{ inputs.args }}
+        FAIL_ON_WARNINGS: ${{ inputs.fail-on-warnings }}
+      run: |
+        set -euo pipefail
+        set +e
+        # shellcheck disable=SC2086
+        output=$("$HOME/.cache/centrifuge-bin/centrifuge" $CENTRIFUGE_ARGS 2>&1)
+        rc=$?
+        set -e
+        printf '%s\n' "$output"
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          {
+            echo "### centrifuge"
+            echo '```text'
+            printf '%s\n' "$output" | tail -n 60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+        if [ "$rc" -ne 0 ] && [ "$FAIL_ON_WARNINGS" = "true" ]; then
+          exit "$rc"
+        fi
