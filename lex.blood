@@ -66,12 +66,12 @@ pub enum TokKind {
 
 @derive(Copy, Eq, Show)
 pub struct Token {
-    pub kind: TokKind
     pub lo: u64
     pub hi: u64
     pub line: u64
     pub col: u64
     pub newlines_before: u64
+    pub kind: TokKind
     pub space_before: bool
 }
 
@@ -125,6 +125,15 @@ priv fn scan_quoted_string(bytes: [u8], lo: u64) -> u64 {
     n
 }
 
+priv fn scan_interp_string(bytes: [u8], i: u64) -> u64 {
+    let n = bytes.len()
+    if i + 2 < n && bytes[i + 1] == '"' && bytes[i + 2] == '"' {
+        scan_multi_string(bytes, i)
+    } else {
+        scan_quoted_string(bytes, i)
+    }
+}
+
 priv fn scan_interp_brace(bytes: [u8], lo: u64) -> u64 {
     let n = bytes.len()
     let i = lo + 1
@@ -138,17 +147,11 @@ priv fn scan_interp_brace(bytes: [u8], lo: u64) -> u64 {
             depth -= 1
             i += 1
         } else if b == '"' {
-            if i + 2 < n && bytes[i + 1] == '"' && bytes[i + 2] == '"' {
-                i = scan_multi_string(bytes, i)
-            } else {
-                i = scan_quoted_string(bytes, i)
-            }
+            i = scan_interp_string(bytes, i)
         } else if b == '\'' {
             i = scan_char_lit(bytes, i)
         } else if b == '/' && i + 1 < n && bytes[i + 1] == '/' {
-            while i < n && bytes[i] != '\n' {
-                i += 1
-            }
+            i = std.bytes.find_byte2(bytes, i + 2, n, '\n', '\n')
         } else {
             i += 1
         }
@@ -176,6 +179,21 @@ priv fn scan_multi_string(bytes: [u8], lo: u64) -> u64 {
     n
 }
 
+priv fn match_raw_hashes(bytes: [u8], start: u64, hashes: u64) -> u64 {
+    let n = bytes.len()
+    let j = start
+    let matched: u64 = 0
+    while matched < hashes && j < n && bytes[j] == '#' {
+        matched += 1
+        j += 1
+    }
+    if matched == hashes {
+        j
+    } else {
+        0
+    }
+}
+
 priv fn try_scan_raw_string(bytes: [u8], lo: u64) -> u64 {
     let n = bytes.len()
     if lo >= n || bytes[lo] != 'r' {
@@ -193,14 +211,9 @@ priv fn try_scan_raw_string(bytes: [u8], lo: u64) -> u64 {
     i += 1
     while i < n {
         if bytes[i] == '"' {
-            let j = i + 1
-            let matched: u64 = 0
-            while matched < hashes && j < n && bytes[j] == '#' {
-                matched += 1
-                j += 1
-            }
-            if matched == hashes {
-                return j
+            let end = match_raw_hashes(bytes, i + 1, hashes)
+            if end > 0 {
+                return end
             }
         }
         i += 1
@@ -226,44 +239,55 @@ priv fn scan_char_lit(bytes: [u8], lo: u64) -> u64 {
     n
 }
 
-priv fn scan_number(bytes: [u8], lo: u64) -> u64 {
+priv fn scan_digits(bytes: [u8], start: u64) -> u64 {
     let n = bytes.len()
-    let i = lo
-    if i + 1 < n && bytes[i] == '0' {
-        let next = bytes[i + 1]
-        if next == 'x' || next == 'X' || next == 'b' || next == 'B' || next == 'o' || next == 'O' {
-            i += 2
-            while i < n && (is_hex_digit(bytes[i]) || bytes[i] == '_' || is_ident_start(bytes[i])) {
-                i += 1
-            }
-            return i
-        }
-    }
+    let i = start
     while i < n && (is_digit(bytes[i]) || bytes[i] == '_') {
         i += 1
     }
-    if i + 1 < n && bytes[i] == '.' && is_digit(bytes[i + 1]) {
-        i += 1
-        while i < n && (is_digit(bytes[i]) || bytes[i] == '_') {
-            i += 1
-        }
-    }
-    if i < n && (bytes[i] == 'e' || bytes[i] == 'E') {
-        let j = i + 1
-        if j < n && (bytes[j] == '+' || bytes[j] == '-') {
-            j += 1
-        }
-        if j < n && is_digit(bytes[j]) {
-            i = j
-            while i < n && (is_digit(bytes[i]) || bytes[i] == '_') {
-                i += 1
-            }
-        }
-    }
-    while i < n && is_ident_cont(bytes[i]) {
+    i
+}
+
+priv fn is_radix_prefix(b: u8) -> bool {
+    b == 'x' || b == 'X' || b == 'b' || b == 'B' || b == 'o' || b == 'O'
+}
+
+priv fn scan_radix_tail(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    let i = start
+    while i < n && (is_hex_digit(bytes[i]) || bytes[i] == '_' || is_ident_start(bytes[i])) {
         i += 1
     }
     i
+}
+
+priv fn scan_exponent(bytes: [u8], i: u64) -> u64 {
+    let n = bytes.len()
+    if i >= n || (bytes[i] != 'e' && bytes[i] != 'E') {
+        return i
+    }
+    let j = i + 1
+    if j < n && (bytes[j] == '+' || bytes[j] == '-') {
+        j += 1
+    }
+    if j < n && is_digit(bytes[j]) {
+        scan_digits(bytes, j)
+    } else {
+        i
+    }
+}
+
+priv fn scan_number(bytes: [u8], lo: u64) -> u64 {
+    let n = bytes.len()
+    if lo + 1 < n && bytes[lo] == '0' && is_radix_prefix(bytes[lo + 1]) {
+        return scan_radix_tail(bytes, lo + 2)
+    }
+    let i = scan_digits(bytes, lo)
+    if i + 1 < n && bytes[i] == '.' && is_digit(bytes[i + 1]) {
+        i = scan_digits(bytes, i + 1)
+    }
+    i = scan_exponent(bytes, i)
+    scan_ident_end(bytes, i)
 }
 
 priv fn advance_pos(bytes: [u8], lo: u64, hi: u64, mut line: u64, mut col: u64) {
@@ -279,108 +303,117 @@ priv fn advance_pos(bytes: [u8], lo: u64, hi: u64, mut line: u64, mut col: u64) 
     }
 }
 
+priv fn skip_trivia(bytes: [u8], mut i: u64, mut line: u64, mut col: u64) -> (u64, u64, u64, u64, bool) {
+    let n = bytes.len()
+    let newlines: u64 = 0
+    let space = false
+    while i < n {
+        let b = bytes[i]
+        if b == '\n' {
+            newlines += 1
+            space = true
+            line += 1
+            col = 1
+            i += 1
+        } else if b == '\r' || b == ' ' || b == '\t' || b == 11 || b == 12 {
+            space = true
+            col += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    (i, line, col, newlines, space)
+}
+
+priv fn scan_ident_end(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    let i = start
+    while i < n && is_ident_cont(bytes[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn scan_r_token(bytes: [u8], i: u64) -> Option<(TokKind, u64)> {
+    let raw_end = try_scan_raw_string(bytes, i)
+    if raw_end > 0 {
+        return .Some((.RawString, raw_end))
+    }
+    if i + 2 < bytes.len() && bytes[i + 1] == '#' && is_ident_start(bytes[i + 2]) {
+        return .Some((.Ident, scan_ident_end(bytes, i + 3)))
+    }
+    .None
+}
+
+priv fn scan_one_token(bytes: [u8], i: u64) -> (TokKind, u64) {
+    let n = bytes.len()
+    let b = bytes[i]
+    if b == '/' && i + 1 < n && bytes[i + 1] == '/' {
+        let kind: TokKind = if i + 2 < n && bytes[i + 2] == '/' { .DocComment } else { .LineComment }
+        return (kind, std.bytes.find_byte2(bytes, i + 2, n, '\n', '\r'))
+    }
+    if b == '"' {
+        return (.String, scan_interp_string(bytes, i))
+    }
+    if b == 'r' {
+        if scan_r_token(bytes, i) is .Some(res) {
+            return res
+        }
+    }
+    if b == '\'' {
+        return (.Char, scan_char_lit(bytes, i))
+    }
+    if is_digit(b) {
+        return (.Number, scan_number(bytes, i))
+    }
+    if is_ident_start(b) {
+        return (.Ident, scan_ident_end(bytes, i + 1))
+    }
+    let (pk, plen) = lex_punct(bytes, i)
+    (pk, i + plen)
+}
+
 pub fn tokenize(src: str) -> Vec<Token> {
     let bytes: [u8] = src
     let n = bytes.len()
     let out = Vec.with_capacity<Token>(n / 4 + 16)
-    let i: u64 = 0
+    let i: u64 = if n >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 }
     let line: u64 = 1
     let col: u64 = 1
-
-    if n >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
-        i = 3
-    }
 
     if i + 1 < n && bytes[i] == '#' && bytes[i + 1] == '!' {
         let lo = i
         i = std.bytes.find_byte2(bytes, i + 2, n, '\n', '\r')
         out.push(Token {
-            kind: .Shebang
             lo
             hi: i
             line: 1
             col: 1
             newlines_before: 0
+            kind: .Shebang
             space_before: false
         })
         col = (i - lo) + 1
     }
 
     while i < n {
-        let newlines_before: u64 = 0
-        let space_before = false
-        while i < n {
-            let b = bytes[i]
-            if b == '\n' {
-                newlines_before += 1
-                space_before = true
-                line += 1
-                col = 1
-                i += 1
-            } else if b == '\r' || b == ' ' || b == '\t' || b == 11 || b == 12 {
-                space_before = true
-                col += 1
-                i += 1
-            } else {
-                break
-            }
-        }
+        let (ni, nline, ncol, newlines_before, space_before) = skip_trivia(bytes, mut i, mut line, mut col)
+        i = ni
+        line = nline
+        col = ncol
         if i >= n {
             break
         }
-
         let lo = i
-        let tok_line = line
-        let tok_col = col
-        let b = bytes[i]
-        let kind: TokKind = .Unknown
-        let hi = i + 1
-
-        if b == '/' && i + 1 < n && bytes[i + 1] == '/' {
-            kind = if i + 2 < n && bytes[i + 2] == '/' { .DocComment } else { .LineComment }
-            hi = std.bytes.find_byte2(bytes, i + 2, n, '\n', '\r')
-        } else if b == '"' {
-            if i + 2 < n && bytes[i + 1] == '"' && bytes[i + 2] == '"' {
-                kind = .MultiString
-                hi = scan_multi_string(bytes, i)
-            } else {
-                kind = .String
-                hi = scan_quoted_string(bytes, i)
-            }
-        } else if b == 'r' && try_scan_raw_string(bytes, i) > 0 {
-            kind = .RawString
-            hi = try_scan_raw_string(bytes, i)
-        } else if b == 'r' && i + 2 < n && bytes[i + 1] == '#' && is_ident_start(bytes[i + 2]) {
-            kind = .Ident
-            hi = i + 3
-            while hi < n && is_ident_cont(bytes[hi]) {
-                hi += 1
-            }
-        } else if b == '\'' {
-            kind = .Char
-            hi = scan_char_lit(bytes, i)
-        } else if is_digit(b) {
-            kind = .Number
-            hi = scan_number(bytes, i)
-        } else if is_ident_start(b) {
-            kind = .Ident
-            hi = i + 1
-            while hi < n && is_ident_cont(bytes[hi]) {
-                hi += 1
-            }
-        } else {
-            let (pk, plen) = lex_punct(bytes, i)
-            kind = pk
-            hi = i + plen
-        }
-
+        let (kind, hi) = scan_one_token(bytes, i)
         out.push(Token {
-            kind
             lo
             hi
-            line: tok_line
-            col: tok_col
+            line
+            col
             newlines_before
+            kind
             space_before
         })
         advance_pos(bytes, lo, hi, mut line, mut col)
@@ -394,74 +427,34 @@ priv fn lex_punct(bytes: [u8], i: u64) -> (TokKind, u64) {
     let b = bytes[i]
     let b1: u8 = if i + 1 < n { bytes[i + 1] } else { 0 }
     let b2: u8 = if i + 2 < n { bytes[i + 2] } else { 0 }
-    if b == '.' && b1 == '.' && b2 == '=' {
-        return (.DotDotEq, 3)
+    match (b, b1, b2) {
+        ('.', '.', '=') => return (.DotDotEq, 3)
+        ('<', '<', '=') => return (.LtLtEq, 3)
+        ('>', '>', '=') => return (.GtGtEq, 3)
+        _ => {}
     }
-    if b == '<' && b1 == '<' && b2 == '=' {
-        return (.LtLtEq, 3)
-    }
-    if b == '>' && b1 == '>' && b2 == '=' {
-        return (.GtGtEq, 3)
-    }
-    if b == '.' && b1 == '.' {
-        return (.DotDot, 2)
-    }
-    if b == '?' && b1 == '?' {
-        return (.QuestionQuestion, 2)
-    }
-    if b == '-' && b1 == '>' {
-        return (.Arrow, 2)
-    }
-    if b == '=' && b1 == '>' {
-        return (.FatArrow, 2)
-    }
-    if b == '=' && b1 == '=' {
-        return (.EqEq, 2)
-    }
-    if b == '!' && b1 == '=' {
-        return (.NotEq, 2)
-    }
-    if b == '<' && b1 == '=' {
-        return (.LtEq, 2)
-    }
-    if b == '>' && b1 == '=' {
-        return (.GtEq, 2)
-    }
-    if b == '<' && b1 == '<' {
-        return (.LtLt, 2)
-    }
-    if b == '>' && b1 == '>' {
-        return (.GtGt, 2)
-    }
-    if b == '&' && b1 == '&' {
-        return (.AmpAmp, 2)
-    }
-    if b == '|' && b1 == '|' {
-        return (.PipePipe, 2)
-    }
-    if b == '+' && b1 == '=' {
-        return (.PlusEq, 2)
-    }
-    if b == '-' && b1 == '=' {
-        return (.MinusEq, 2)
-    }
-    if b == '*' && b1 == '=' {
-        return (.StarEq, 2)
-    }
-    if b == '/' && b1 == '=' {
-        return (.SlashEq, 2)
-    }
-    if b == '%' && b1 == '=' {
-        return (.PercentEq, 2)
-    }
-    if b == '&' && b1 == '=' {
-        return (.AmpEq, 2)
-    }
-    if b == '|' && b1 == '=' {
-        return (.PipeEq, 2)
-    }
-    if b == '^' && b1 == '=' {
-        return (.CaretEq, 2)
+    match (b, b1) {
+        ('.', '.') => return (.DotDot, 2)
+        ('?', '?') => return (.QuestionQuestion, 2)
+        ('-', '>') => return (.Arrow, 2)
+        ('=', '>') => return (.FatArrow, 2)
+        ('=', '=') => return (.EqEq, 2)
+        ('!', '=') => return (.NotEq, 2)
+        ('<', '=') => return (.LtEq, 2)
+        ('>', '=') => return (.GtEq, 2)
+        ('<', '<') => return (.LtLt, 2)
+        ('>', '>') => return (.GtGt, 2)
+        ('&', '&') => return (.AmpAmp, 2)
+        ('|', '|') => return (.PipePipe, 2)
+        ('+', '=') => return (.PlusEq, 2)
+        ('-', '=') => return (.MinusEq, 2)
+        ('*', '=') => return (.StarEq, 2)
+        ('/', '=') => return (.SlashEq, 2)
+        ('%', '=') => return (.PercentEq, 2)
+        ('&', '=') => return (.AmpEq, 2)
+        ('|', '=') => return (.PipeEq, 2)
+        ('^', '=') => return (.CaretEq, 2)
+        _ => {}
     }
     let k: TokKind = match b {
         '(' => .LParen
@@ -495,6 +488,25 @@ priv fn lex_punct(bytes: [u8], i: u64) -> (TokKind, u64) {
     (k, 1)
 }
 
+priv fn bracket_matches(open: TokKind, close: TokKind) -> bool {
+    (open is .LParen && close is .RParen)
+        || (open is .LBracket && close is .RBracket)
+        || (open is .LBrace && close is .RBrace)
+}
+
+priv fn pop_matching_bracket(tokens: [Token], mut stack: Vec<u64>, mut pair: Vec<u64>, close_idx: u64) {
+    let close_kind = tokens[close_idx].kind
+    while stack.len() > 0 {
+        let top = stack[stack.len() - 1]
+        let _ = (try stack.pop()).ok()
+        if bracket_matches(tokens[top].kind, close_kind) {
+            pair[top] = close_idx
+            pair[close_idx] = top
+            return
+        }
+    }
+}
+
 pub fn compute_pairs(tokens: [Token]) -> Vec<u64> {
     let n = tokens.len()
     let pair = Vec.filled<u64>(n, NO_PAIR)
@@ -505,19 +517,7 @@ pub fn compute_pairs(tokens: [Token]) -> Vec<u64> {
         if k is .LParen | .LBracket | .LBrace {
             stack.push(i)
         } else if k is .RParen | .RBracket | .RBrace {
-            while stack.len() > 0 {
-                let top = stack[stack.len() - 1]
-                let tk = tokens[top].kind
-                let matches = (tk is .LParen && k is .RParen)
-                    || (tk is .LBracket && k is .RBracket)
-                    || (tk is .LBrace && k is .RBrace)
-                let _ = (try stack.pop()).ok()
-                if matches {
-                    pair[top] = i
-                    pair[i] = top
-                    break
-                }
-            }
+            pop_matching_bracket(tokens, mut stack, mut pair, i)
         }
         i += 1
     }

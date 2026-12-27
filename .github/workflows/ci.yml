@@ -33,6 +33,7 @@ jobs:
           ./build/centrifuge --list-rules
           set +e
           output=$(./build/centrifuge --summary . 2>&1)
+          rc=$?
           set -e
           printf '%s\n' "$output"
           {
@@ -41,6 +42,9 @@ jobs:
             printf '%s\n' "$output" | tail -n 60
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
       - name: Check formatting with blood-fmt
         uses: uhvesta/blood-fmt@main
         with:

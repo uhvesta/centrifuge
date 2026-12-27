@@ -3,7 +3,15 @@ namespace centrifuge
 
 pub const VERSION: str = "centrifuge 0.1.0"
 
-priv struct CliOpts {
+priv struct CliOptions {
+    config_path: str = ""
+    allow_codes: Vec<str> = []
+    deny_codes: Vec<str> = []
+    paths: Vec<str> = []
+    max_cyclomatic: u64 = 0
+    max_cognitive: u64 = 0
+    max_nesting: u64 = 0
+    max_line_width: u64 = 0
     json: bool = false
     summary: bool = false
     layout: bool = false
@@ -14,16 +22,8 @@ priv struct CliOpts {
     pedantic: bool = false
     strict: bool = false
     no_tests: bool = false
-    config_path: str = ""
-    max_cyclomatic: u64 = 0
-    max_cognitive: u64 = 0
-    max_nesting: u64 = 0
-    max_line_width: u64 = 0
-    allow_codes: Vec<str> = []
-    deny_codes: Vec<str> = []
     show_help: bool = false
     show_version: bool = false
-    paths: Vec<str> = []
 }
 
 priv fn help_text() -> str {
@@ -52,117 +52,112 @@ priv fn help_text() -> str {
         .concat("  -V, --version         Show version\n")
 }
 
-priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
-    let opts = CliOpts {}
+priv fn parse_flag_u64(args: [str], mut i: u64, flag: str) -> Result<u64, str> {
+    if i + 1 >= args.len() {
+        return .Err("missing number after $flag")
+    }
+    i += 1
+    let .Some(n) = (try std.num.parse_u64(args[i])).ok() else {
+        return .Err("invalid $flag: ${args[i]}")
+    }
+    .Ok(n)
+}
+
+priv fn parse_flag_str(args: [str], mut i: u64, flag: str) -> Result<str, str> {
+    if i + 1 >= args.len() {
+        return .Err("missing value after $flag")
+    }
+    i += 1
+    .Ok(args[i].clone())
+}
+
+priv fn apply_bool_flag(a: str, mut opts: CliOptions) -> bool {
+    match a {
+        "-h" | "--help" => opts.show_help = true
+        "-V" | "--version" => opts.show_version = true
+        "--json" => opts.json = true
+        "--summary" => opts.summary = true
+        "--layout" => opts.layout = true
+        "--list-rules" => opts.list_rules = true
+        "--fix" => opts.fix = true
+        "--dry-run" => opts.dry_run = true
+        "--check-ffi-padding" => opts.check_ffi_padding = true
+        "--pedantic" => opts.pedantic = true
+        "--strict" => opts.strict = true
+        "--no-tests" => opts.no_tests = true
+        _ => return false
+    }
+    true
+}
+
+priv fn apply_value_flag(args: [str], mut i: u64, mut opts: CliOptions) -> Result<bool, str> {
+    let a = args[i]
+    match a {
+        "--allow" => opts.allow_codes.push(parse_flag_str(args, mut i, a)?)
+        "--deny" => opts.deny_codes.push(parse_flag_str(args, mut i, a)?)
+        "--config" => opts.config_path = parse_flag_str(args, mut i, a)?
+        "--max-cyclomatic" => opts.max_cyclomatic = parse_flag_u64(args, mut i, a)?
+        "--max-cognitive" => opts.max_cognitive = parse_flag_u64(args, mut i, a)?
+        "--max-nesting" => opts.max_nesting = parse_flag_u64(args, mut i, a)?
+        "--max-line-width" => opts.max_line_width = parse_flag_u64(args, mut i, a)?
+        _ => return .Ok(false)
+    }
+    .Ok(true)
+}
+
+priv fn parse_cli(args: [str]) -> Result<CliOptions, str> {
+    let opts = CliOptions {}
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
-        if a == "-h" || a == "--help" {
-            opts.show_help = true
-        } else if a == "-V" || a == "--version" {
-            opts.show_version = true
-        } else if a == "--json" {
-            opts.json = true
-        } else if a == "--summary" {
-            opts.summary = true
-        } else if a == "--layout" {
-            opts.layout = true
-        } else if a == "--list-rules" {
-            opts.list_rules = true
-        } else if a == "--fix" {
-            opts.fix = true
-        } else if a == "--dry-run" {
-            opts.dry_run = true
-        } else if a == "--check-ffi-padding" {
-            opts.check_ffi_padding = true
-        } else if a == "--pedantic" {
-            opts.pedantic = true
-        } else if a == "--strict" {
-            opts.strict = true
-        } else if a == "--no-tests" {
-            opts.no_tests = true
-        } else if a == "--allow" {
-            if i + 1 >= args.len() {
-                return .Err("missing rule code after --allow")
-            }
+        if apply_bool_flag(a, mut opts) {
             i += 1
-            opts.allow_codes.push(args[i].clone())
-        } else if a == "--deny" {
-            if i + 1 >= args.len() {
-                return .Err("missing rule code after --deny")
-            }
-            i += 1
-            opts.deny_codes.push(args[i].clone())
-        } else if a == "--max-cyclomatic" {
-            if i + 1 >= args.len() {
-                return .Err("missing number after --max-cyclomatic")
-            }
-            i += 1
-            opts.max_cyclomatic = (try std.num.parse_u64(args[i])).ok()
-                ?? return .Err("invalid --max-cyclomatic: ${args[i]}")
-        } else if a == "--max-cognitive" {
-            if i + 1 >= args.len() {
-                return .Err("missing number after --max-cognitive")
-            }
-            i += 1
-            opts.max_cognitive = (try std.num.parse_u64(args[i])).ok()
-                ?? return .Err("invalid --max-cognitive: ${args[i]}")
-        } else if a == "--max-nesting" {
-            if i + 1 >= args.len() {
-                return .Err("missing number after --max-nesting")
-            }
-            i += 1
-            opts.max_nesting = (try std.num.parse_u64(args[i])).ok() ?? return .Err("invalid --max-nesting: ${args[i]}")
-        } else if a == "--max-line-width" {
-            if i + 1 >= args.len() {
-                return .Err("missing number after --max-line-width")
-            }
-            i += 1
-            opts.max_line_width = (try std.num.parse_u64(args[i])).ok()
-                ?? return .Err("invalid --max-line-width: ${args[i]}")
-        } else if a == "--config" {
-            if i + 1 >= args.len() {
-                return .Err("missing path after --config")
-            }
-            i += 1
-            opts.config_path = args[i].clone()
-        } else if a.starts_with("-") {
-            return .Err("unknown option: $a (try `centrifuge --help`)")
-        } else {
-            opts.paths.push(a.clone())
+            continue
         }
+        if apply_value_flag(args, mut i, mut opts)? {
+            i += 1
+            continue
+        }
+        if a.starts_with("-") {
+            return .Err("unknown option: $a (try `centrifuge --help`)")
+        }
+        opts.paths.push(a.clone())
         i += 1
     }
     .Ok(opts)
 }
 
-priv fn load_config(opts: CliOpts) -> Result<Config, str> needs { std.sys.Fs } {
-    let cfg = Config.default()
-    let cfg_path = if opts.config_path != "" {
-        opts.config_path.clone()
-    } else if std.sys.Fs.exists("centrifuge.toml") ?? false {
-        "centrifuge.toml"
-    } else if std.sys.Fs.exists("centrifuge.json") ?? false {
-        "centrifuge.json"
-    } else {
-        ""
+priv fn resolve_config_path(explicit: str) -> str needs { std.sys.Fs } {
+    if explicit != "" {
+        return explicit.clone()
     }
-    if cfg_path != "" {
-        let text = try { std.sys.Fs.read_text(cfg_path)? } catch {
-            std.sys.IoError { .. } => return .Err("cannot read config file: $cfg_path")
-            std.Malformed { .. } => return .Err("invalid UTF-8 in config file: $cfg_path")
-        }
-        if cfg_path.ends_with(".toml") {
-            cfg = match Config.from_toml(text) {
-                .Ok(c) => c
-                .Err(msg) => return .Err("invalid TOML in $cfg_path ($msg)")
-            }
-        } else {
-            cfg = try { Config.from_json(text)? } catch {
-                std.json.Bad { .. } => return .Err("invalid JSON in config file: $cfg_path")
-            }
+    if std.sys.Fs.exists("centrifuge.toml") ?? false {
+        return "centrifuge.toml"
+    }
+    if std.sys.Fs.exists("centrifuge.json") ?? false {
+        return "centrifuge.json"
+    }
+    ""
+}
+
+priv fn read_config_file(cfg_path: str) -> Result<Config, str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(cfg_path)? } catch {
+        std.sys.IoError { .. } => return .Err("cannot read config file: $cfg_path")
+        std.Malformed { .. } => return .Err("invalid UTF-8 in config file: $cfg_path")
+    }
+    if cfg_path.ends_with(".toml") {
+        return match Config.from_toml(text) {
+            .Ok(c) => .Ok(c)
+            .Err(msg) => .Err("invalid TOML in $cfg_path ($msg)")
         }
     }
+    let cfg = try { Config.from_json(text)? } catch {
+        std.json.Bad { .. } => return .Err("invalid JSON in config file: $cfg_path")
+    }
+    .Ok(cfg)
+}
+
+priv fn apply_cli_overrides(opts: CliOptions, mut cfg: Config) -> Result<(), str> {
     if opts.pedantic {
         cfg.pedantic = true
     }
@@ -196,6 +191,13 @@ priv fn load_config(opts: CliOpts) -> Result<Config, str> needs { std.sys.Fs } {
         }
         cfg.deny_rule(r)
     }
+    .Ok(())
+}
+
+priv fn load_config(opts: CliOptions) -> Result<Config, str> needs { std.sys.Fs } {
+    let cfg_path = resolve_config_path(opts.config_path)
+    let cfg = if cfg_path != "" { read_config_file(cfg_path)? } else { Config.default() }
+    apply_cli_overrides(opts, mut cfg)?
     .Ok(cfg)
 }
 
@@ -204,14 +206,12 @@ priv fn should_skip_dir(name: str) -> bool {
 }
 
 priv fn collect_blood_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
-    let entries = (try std.sys.Fs.list(root)).ok()
-    if entries is .None {
+    let .Some(list) = (try std.sys.Fs.list(root)).ok() else {
         if root.ends_with(".blood") {
             out.push(root.clone())
         }
         return
     }
-    let .Some(list) = entries else { return }
     for entry in list {
         let name = entry.name
         let child = std.path.join(root, name)
@@ -225,34 +225,120 @@ priv fn collect_blood_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
     }
 }
 
+priv fn apply_file_fixes(
+    path: str,
+    src: str,
+    cfg: Config,
+    dry_run: bool,
+    mut total_fixes: u64,
+    mut fixed_files: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let fx = fix_source(path, src, cfg)
+    if fx.applied == 0 {
+        return .Ok(src.clone())
+    }
+    total_fixes += fx.applied
+    fixed_files += 1
+    if dry_run {
+        let _ = (try std.sys.Stdio.write_out("would fix ${fx.applied} issue(s) in $path:\n")).ok()
+        for e in fx.edits {
+            let _ = (try std.sys.Stdio.write_out("  line ${e.line}: [${rule_code(e.rule)}]\n")).ok()
+        }
+        return .Ok(src.clone())
+    }
+    let wr = try std.sys.write_text(path, fx.text)
+    if wr.is_err() {
+        return .Err("cannot write $path")
+    }
+    .Ok(fx.text)
+}
+
+priv fn process_one_file(
+    path: str,
+    opts: CliOptions,
+    cfg: Config,
+    mut total_fixes: u64,
+    mut fixed_files: u64,
+    mut report: Report,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let src = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("centrifuge: cannot read $path")
+            return false
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("centrifuge: invalid UTF-8 in $path")
+            return false
+        }
+    }
+    if opts.fix {
+        match apply_file_fixes(path, src, cfg, opts.dry_run, mut total_fixes, mut fixed_files) {
+            .Ok(updated) => src = updated
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("centrifuge: $msg")
+                return false
+            }
+        }
+    }
+    analyze_file(path, src, cfg, mut report)
+    true
+}
+
+priv fn exit_code_for(report: Report, read_errors: u64, strict: bool) -> u8 {
+    if read_errors > 0 {
+        return 2
+    }
+    for f in report.findings {
+        if f.severity is .Warning || strict {
+            return 1
+        }
+    }
+    0
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         run_cli()
     }
 }
 
+priv fn handle_immediate_cli(opts: CliOptions) -> Option<u8> needs { std.sys.Stdio } {
+    if opts.show_help {
+        let _ = (try std.sys.Stdio.write_out(help_text())).ok()
+        return .Some(0)
+    }
+    if opts.show_version {
+        let _ = (try std.sys.Stdio.write_out("$VERSION\n")).ok()
+        return .Some(0)
+    }
+    if opts.list_rules {
+        let _ = (try std.sys.Stdio.write_out(render_rules_table())).ok()
+        return .Some(0)
+    }
+    .None
+}
+
+priv fn collect_target_files(paths: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let targets: Vec<str> = if paths.len() == 0 { ["."] } else { paths.to_vec() }
+    let files: Vec<str> = []
+    for t in targets {
+        collect_blood_files(t, mut files)
+    }
+    files.sort()
+    files
+}
+
 priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    let args = std.os.args()
-    let opts = match parse_cli(args) {
+    let opts = match parse_cli(std.os.args()) {
         .Ok(o) => o
         .Err(msg) => {
             std.sys.Stdio.eprintln("centrifuge: $msg")
             return 2
         }
     }
-    if opts.show_help {
-        let _ = (try std.sys.Stdio.write_out(help_text())).ok()
-        return 0
+    if handle_immediate_cli(opts) is .Some(code) {
+        return code
     }
-    if opts.show_version {
-        let _ = (try std.sys.Stdio.write_out("$VERSION\n")).ok()
-        return 0
-    }
-    if opts.list_rules {
-        let _ = (try std.sys.Stdio.write_out(render_rules_table())).ok()
-        return 0
-    }
-
     let cfg = match load_config(opts) {
         .Ok(c) => c
         .Err(msg) => {
@@ -261,73 +347,26 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         }
     }
 
-    let targets: Vec<str> = if opts.paths.len() == 0 { ["."] } else { opts.paths.clone() }
-    let files: Vec<str> = []
-    for t in targets {
-        collect_blood_files(t, mut files)
-    }
-    files.sort()
-
     let report = Report {}
     let read_errors: u64 = 0
     let total_fixes: u64 = 0
     let fixed_files: u64 = 0
-    for path in files {
-        let src = try { std.sys.Fs.read_text(path)? } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("centrifuge: cannot read $path")
-                read_errors += 1
-                continue
-            }
-            std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("centrifuge: invalid UTF-8 in $path")
-                read_errors += 1
-                continue
-            }
+    for path in collect_target_files(opts.paths) {
+        if !process_one_file(path, opts, cfg, mut total_fixes, mut fixed_files, mut report) {
+            read_errors += 1
         }
-        if opts.fix {
-            let fx = fix_source(path, src, cfg)
-            if fx.applied > 0 {
-                total_fixes += fx.applied
-                fixed_files += 1
-                if opts.dry_run {
-                    let _ = (try std.sys.Stdio.write_out("would fix ${fx.applied} issue(s) in $path:\n")).ok()
-                    for e in fx.edits {
-                        let _ = (try std.sys.Stdio.write_out("  line ${e.line}: [${rule_code(e.rule)}]\n")).ok()
-                    }
-                } else {
-                    let wr = try std.sys.write_text(path, fx.text)
-                    if wr.is_err() {
-                        std.sys.Stdio.eprintln("centrifuge: cannot write $path")
-                        read_errors += 1
-                    } else {
-                        src = fx.text
-                    }
-                }
-            }
-        }
-        analyze_file(path, src, cfg, mut report)
     }
 
     if opts.fix && !opts.json {
         let verb = if opts.dry_run { "would apply" } else { "applied" }
-        let _ = (try std.sys.Stdio.write_out("centrifuge --fix: $verb $total_fixes fix(es) across $fixed_files file(s)\n")).ok()
+        let msg = "centrifuge --fix: $verb $total_fixes fix(es) across $fixed_files file(s)\n"
+        let _ = (try std.sys.Stdio.write_out(msg)).ok()
     }
-
     let rendered = if opts.json {
         render_json(report)
     } else {
         render_human(report, RenderOptions { summary: opts.summary, layout: opts.layout })
     }
     let _ = (try std.sys.Stdio.write_out(rendered)).ok()
-
-    if read_errors > 0 {
-        return 2
-    }
-    for f in report.findings {
-        if f.severity is .Warning || opts.strict {
-            return 1
-        }
-    }
-    0
+    exit_code_for(report, read_errors, opts.strict)
 }

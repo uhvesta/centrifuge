@@ -8,43 +8,47 @@ pub struct RenderOptions {
     pub layout: bool = false
 }
 
+priv fn render_finding(f: Finding, mut out: std.bytes.Bytes) {
+    let code = rule_code(f.rule)
+    let cat = rule_category(f.rule).label()
+    out.push_str("${f.severity.label()}[$code]: ${f.message}\n")
+    out.push_str("  --> ${f.file}:${f.line}:${f.col} ($cat)\n")
+    if f.excerpt != "" {
+        let line_str = "${f.line}"
+        let pad = spaces(line_str.len())
+        out.push_str("$pad |\n")
+        out.push_str("$line_str | ${f.excerpt}\n")
+        let caret_pad = spaces(if f.col > 0 { f.col - 1 } else { 0 })
+        let carets = repeat_char('^', if f.span_len > 40 { 40 } else { f.span_len })
+        out.push_str("$pad | $caret_pad$carets\n")
+    }
+    out.push_str("  = help: ${f.hint}\n\n")
+}
+
 /// Renders findings in Clippy-style human-readable format with source excerpts and hints.
 pub fn render_human(report: Report, opts: RenderOptions) -> str {
-    let show_summary = opts.summary
-    let show_layout = opts.layout
     let out = std.bytes.Bytes.new()
     let warnings: u64 = 0
     let advices: u64 = 0
 
     for f in report.findings {
-        let code = rule_code(f.rule)
-        let cat = rule_category(f.rule).label()
         match f.severity {
             .Warning => warnings += 1
             .Advice => advices += 1
         }
-        out.push_str("${f.severity.label()}[$code]: ${f.message}\n")
-        out.push_str("  --> ${f.file}:${f.line}:${f.col} ($cat)\n")
-        if f.excerpt != "" {
-            let line_str = "${f.line}"
-            let pad = spaces(line_str.len())
-            out.push_str("$pad |\n")
-            out.push_str("$line_str | ${f.excerpt}\n")
-            let caret_pad = spaces(if f.col > 0 { f.col - 1 } else { 0 })
-            let carets = repeat_char('^', if f.span_len > 40 { 40 } else { f.span_len })
-            out.push_str("$pad | $caret_pad$carets\n")
-        }
-        out.push_str("  = help: ${f.hint}\n\n")
+        render_finding(f, mut out)
     }
 
-    if show_summary && report.metrics.len() > 0 {
+    if opts.summary && report.metrics.len() > 0 {
         render_hotspot_table(report.metrics, mut out)
     }
-    if (show_layout || show_summary) && report.layouts.len() > 0 {
+    if (opts.layout || opts.summary) && report.layouts.len() > 0 {
         render_layout_table(report.layouts, mut out)
     }
 
-    out.push_str("centrifuge: scanned ${report.files_scanned} file(s), ${report.metrics.len()} function(s) — $warnings warning(s), $advices advice(s)\n")
+    let nfiles = report.files_scanned
+    let nfns = report.metrics.len()
+    out.push_str("centrifuge: scanned $nfiles file(s), $nfns function(s) — $warnings warning(s), $advices advice(s)\n")
     (try out.to_str()).ok() ?? ""
 }
 

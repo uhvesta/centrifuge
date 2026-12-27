@@ -168,10 +168,12 @@ pub fn rule_category(id: RuleId) -> Category {
 }
 
 /// Zero-allocation default severity lookup.
+/// `cognitive_complexity` is the primary complexity warning gate; McCabe `cyclomatic_complexity`
+/// defaults to `Advice` so flat enum `match` dispatch tables don't produce noisy warnings.
 @inline
 pub fn rule_default_severity(id: RuleId) -> Severity {
     match id {
-        .CyclomaticComplexity | .CognitiveComplexity | .ExcessiveNesting | .TooManyArguments | .PreferLetElse | .SemicolonChain | .InlineMultiBranchIf | .InlineMatchBlock | .LargeEnumVariant | .NoneEnumVariant | .BoolComparison | .EmptyBlock => .Warning
+        .CognitiveComplexity | .ExcessiveNesting | .TooManyArguments | .PreferLetElse | .SemicolonChain | .InlineMultiBranchIf | .InlineMatchBlock | .LargeEnumVariant | .NoneEnumVariant | .BoolComparison | .EmptyBlock => .Warning
         _ => .Advice
     }
 }
@@ -183,13 +185,13 @@ pub fn rule_is_fixable(id: RuleId) -> bool {
 }
 
 pub struct RuleSpec {
-    pub id: RuleId
     pub code: str
+    pub summary: str
+    pub id: RuleId
     pub category: Category
     pub severity: Severity
     pub pedantic: bool
     pub fixable: bool
-    pub summary: str
 }
 
 /// Returns the complete catalog of all 32 built-in centrifuge rules (for `--list-rules`).
@@ -281,103 +283,41 @@ pub fn rule_summary(id: RuleId) -> str {
 }
 
 pub fn rule_by_code(code: str) -> Option<RuleId> {
-    if code == "cyclomatic_complexity" {
-        return .Some(.CyclomaticComplexity)
+    match code {
+        "cyclomatic_complexity" => .Some(.CyclomaticComplexity)
+        "cognitive_complexity" => .Some(.CognitiveComplexity)
+        "excessive_nesting" => .Some(.ExcessiveNesting)
+        "too_many_arguments" => .Some(.TooManyArguments)
+        "too_many_lines" => .Some(.TooManyLines)
+        "complex_boolean_expr" => .Some(.ComplexBooleanExpr)
+        "prefer_let_else" => .Some(.PreferLetElse)
+        "early_return_guard" => .Some(.EarlyReturnGuard)
+        "needless_else" => .Some(.NeedlessElse)
+        "semicolon_chain" => .Some(.SemicolonChain)
+        "dense_line" => .Some(.DenseLine)
+        "inline_multi_branch_if" => .Some(.InlineMultiBranchIf)
+        "inline_match_block" => .Some(.InlineMatchBlock)
+        "wide_struct_literal" => .Some(.WideStructLiteral)
+        "magic_number" => .Some(.MagicNumber)
+        "large_enum_variant" => .Some(.LargeEnumVariant)
+        "struct_field_padding" => .Some(.StructFieldPadding)
+        "none_enum_variant" => .Some(.NoneEnumVariant)
+        "bare_visibility" => .Some(.BareVisibility)
+        "abbreviated_type_name" => .Some(.AbbreviatedTypeName)
+        "legacy_len_field" => .Some(.LegacyLenField)
+        "legacy_attr_eq" => .Some(.LegacyAttrEq)
+        "collapsible_if" => .Some(.CollapsibleIf)
+        "collapsible_else_if" => .Some(.CollapsibleElseIf)
+        "bool_comparison" => .Some(.BoolComparison)
+        "manual_compound_assign" => .Some(.ManualCompoundAssign)
+        "redundant_return" => .Some(.RedundantReturn)
+        "legacy_semicolon" => .Some(.LegacySemicolon)
+        "legacy_option_variant" => .Some(.LegacyOptionVariant)
+        "empty_block" => .Some(.EmptyBlock)
+        "missing_pub_doc" => .Some(.MissingPubDoc)
+        "unexplained_todo" => .Some(.UnexplainedTodo)
+        _ => .None
     }
-    if code == "cognitive_complexity" {
-        return .Some(.CognitiveComplexity)
-    }
-    if code == "excessive_nesting" {
-        return .Some(.ExcessiveNesting)
-    }
-    if code == "too_many_arguments" {
-        return .Some(.TooManyArguments)
-    }
-    if code == "too_many_lines" {
-        return .Some(.TooManyLines)
-    }
-    if code == "complex_boolean_expr" {
-        return .Some(.ComplexBooleanExpr)
-    }
-    if code == "prefer_let_else" {
-        return .Some(.PreferLetElse)
-    }
-    if code == "early_return_guard" {
-        return .Some(.EarlyReturnGuard)
-    }
-    if code == "needless_else" {
-        return .Some(.NeedlessElse)
-    }
-    if code == "semicolon_chain" {
-        return .Some(.SemicolonChain)
-    }
-    if code == "dense_line" {
-        return .Some(.DenseLine)
-    }
-    if code == "inline_multi_branch_if" {
-        return .Some(.InlineMultiBranchIf)
-    }
-    if code == "inline_match_block" {
-        return .Some(.InlineMatchBlock)
-    }
-    if code == "wide_struct_literal" {
-        return .Some(.WideStructLiteral)
-    }
-    if code == "magic_number" {
-        return .Some(.MagicNumber)
-    }
-    if code == "large_enum_variant" {
-        return .Some(.LargeEnumVariant)
-    }
-    if code == "struct_field_padding" {
-        return .Some(.StructFieldPadding)
-    }
-    if code == "none_enum_variant" {
-        return .Some(.NoneEnumVariant)
-    }
-    if code == "bare_visibility" {
-        return .Some(.BareVisibility)
-    }
-    if code == "abbreviated_type_name" {
-        return .Some(.AbbreviatedTypeName)
-    }
-    if code == "legacy_len_field" {
-        return .Some(.LegacyLenField)
-    }
-    if code == "legacy_attr_eq" {
-        return .Some(.LegacyAttrEq)
-    }
-    if code == "collapsible_if" {
-        return .Some(.CollapsibleIf)
-    }
-    if code == "collapsible_else_if" {
-        return .Some(.CollapsibleElseIf)
-    }
-    if code == "bool_comparison" {
-        return .Some(.BoolComparison)
-    }
-    if code == "manual_compound_assign" {
-        return .Some(.ManualCompoundAssign)
-    }
-    if code == "redundant_return" {
-        return .Some(.RedundantReturn)
-    }
-    if code == "legacy_semicolon" {
-        return .Some(.LegacySemicolon)
-    }
-    if code == "legacy_option_variant" {
-        return .Some(.LegacyOptionVariant)
-    }
-    if code == "empty_block" {
-        return .Some(.EmptyBlock)
-    }
-    if code == "missing_pub_doc" {
-        return .Some(.MissingPubDoc)
-    }
-    if code == "unexplained_todo" {
-        return .Some(.UnexplainedTodo)
-    }
-    .None
 }
 
 /// Tuneable thresholds and O(1) bitmask rule toggles (`centrifuge.toml` or `centrifuge.json`).
@@ -495,6 +435,21 @@ priv fn parse_toml_str_array(val: view str) -> Option < Vec < str >> {
     .Some(out)
 }
 
+priv fn apply_toml_rule_array(mut cfg: Config, key: view str, val: view str, line_no: u64) -> Result<(), str> {
+    let .Some(list) = parse_toml_str_array(val) else {
+        return .Err("line $line_no: expected string array for `$key`")
+    }
+    for code in list {
+        let .Some(r) = rule_by_code(code) else { continue }
+        if key == "allow" {
+            cfg.allow_rule(r)
+        } else {
+            cfg.deny_rule(r)
+        }
+    }
+    .Ok(())
+}
+
 /// Parses a `centrifuge.toml` config string on top of `Config.default()`.
 /// Supports flat `key = value` pairs, `[centrifuge]`/`[thresholds]` headers, `#` comments,
 /// and string arrays (`allow = ["dense_line"]`, `deny = ["prefer_let_else"]`).
@@ -507,31 +462,14 @@ pub fn Config.from_toml(text: str) -> Result<Config, str> {
         if clean.is_empty() || (clean.starts_with("[") && clean.ends_with("]")) {
             continue
         }
-        let eq = match (try clean.find("=")).ok() {
-            .Some(pos) => pos
-            .None => return .Err("line $line_no: expected `key = value`")
+        let .Some(eq) = (try clean.find("=")).ok() else {
+            return .Err("line $line_no: expected `key = value`")
         }
         let key = clean[0..eq].trim()
         let val = clean[eq + 1..clean.len()].trim()
-        if key == "allow" {
-            let .Some(list) = parse_toml_str_array(val) else {
-                return .Err("line $line_no: expected string array for `allow`")
-            }
-            for code in list {
-                if rule_by_code(code) is .Some(r) {
-                    cfg.allow_rule(r)
-                }
-            }
-            continue
-        }
-        if key == "deny" {
-            let .Some(list) = parse_toml_str_array(val) else {
-                return .Err("line $line_no: expected string array for `deny`")
-            }
-            for code in list {
-                if rule_by_code(code) is .Some(r) {
-                    cfg.deny_rule(r)
-                }
+        if key == "allow" || key == "deny" {
+            if apply_toml_rule_array(mut cfg, key, val, line_no) is .Err(msg) {
+                return .Err(msg)
             }
             continue
         }
@@ -543,122 +481,80 @@ pub fn Config.from_toml(text: str) -> Result<Config, str> {
 }
 
 priv fn apply_toml_scalar(mut cfg: Config, key: view str, val: view str) -> bool {
-    if key == "pedantic" {
+    if key == "pedantic" || key == "ignore_tests" || key == "check_repr_c_padding" {
         let .Some(b) = parse_toml_bool(val) else { return false }
-        cfg.pedantic = b
-        return true
-    }
-    if key == "ignore_tests" {
-        let .Some(b) = parse_toml_bool(val) else { return false }
-        cfg.ignore_tests = b
-        return true
-    }
-    if key == "check_repr_c_padding" {
-        let .Some(b) = parse_toml_bool(val) else { return false }
-        cfg.check_repr_c_padding = b
+        match key {
+            "pedantic" => cfg.pedantic = b
+            "ignore_tests" => cfg.ignore_tests = b
+            _ => cfg.check_repr_c_padding = b
+        }
         return true
     }
     let .Some(n) = (try std.num.parse_u64(val)).ok() else { return false }
-    if key == "max_cyclomatic" {
-        cfg.max_cyclomatic = n
-    } else if key == "max_cognitive" {
-        cfg.max_cognitive = n
-    } else if key == "max_nesting" {
-        cfg.max_nesting = n
-    } else if key == "max_arguments" {
-        cfg.max_arguments = n
-    } else if key == "max_lines" {
-        cfg.max_lines = n
-    } else if key == "max_boolean_ops" {
-        cfg.max_boolean_ops = n
-    } else if key == "max_line_width" {
-        cfg.max_line_width = n
-    } else if key == "max_inline_struct_fields" {
-        cfg.max_inline_struct_fields = n
-    } else if key == "min_let_else_lines" {
-        cfg.min_let_else_lines = n
-    } else if key == "min_guard_lines" {
-        cfg.min_guard_lines = n
-    } else if key == "max_enum_variant_bytes" {
-        cfg.max_enum_variant_bytes = n
-    } else if key == "enum_skew_ratio" {
-        cfg.enum_skew_ratio = n
-    } else if key == "min_padding_savings" {
-        cfg.min_padding_savings = n
+    match key {
+        "max_cyclomatic" => cfg.max_cyclomatic = n
+        "max_cognitive" => cfg.max_cognitive = n
+        "max_nesting" => cfg.max_nesting = n
+        "max_arguments" => cfg.max_arguments = n
+        "max_lines" => cfg.max_lines = n
+        "max_boolean_ops" => cfg.max_boolean_ops = n
+        "max_line_width" => cfg.max_line_width = n
+        "max_inline_struct_fields" => cfg.max_inline_struct_fields = n
+        "min_let_else_lines" => cfg.min_let_else_lines = n
+        "min_guard_lines" => cfg.min_guard_lines = n
+        "max_enum_variant_bytes" => cfg.max_enum_variant_bytes = n
+        "enum_skew_ratio" => cfg.enum_skew_ratio = n
+        "min_padding_savings" => cfg.min_padding_savings = n
+        _ => {}
     }
     true
+}
+
+priv fn read_json_u64(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { std.json.Bad } {
+    let .Some(v) = (try c.field(key)).ok() else { return fallback }
+    v.as_u64()?
+}
+
+priv fn read_json_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool fails { std.json.Bad } {
+    let .Some(v) = (try c.field(key)).ok() else { return fallback }
+    v.as_bool()?
+}
+
+priv fn apply_json_rule_list(c: std.json.Cursor, key: str, allow: bool, mut cfg: Config) fails { std.json.Bad } {
+    let .Some(arr) = (try c.field(key)).ok() else { return }
+    let cur = arr
+    while cur.next_elem()? is .Some(item) {
+        let .Some(r) = rule_by_code(item.as_str()?) else { continue }
+        if allow {
+            cfg.allow_rule(r)
+        } else {
+            cfg.deny_rule(r)
+        }
+    }
 }
 
 /// Parses a `centrifuge.json` config string on top of `Config.default()`.
 pub fn Config.from_json(text: str) -> Config fails { std.json.Bad } {
     let cfg = Config.default()
     let c = std.json.Cursor.new(text)
-    if (try c.field("max_cyclomatic")).ok() is .Some(v) {
-        cfg.max_cyclomatic = v.as_u64()?
-    }
-    if (try c.field("max_cognitive")).ok() is .Some(v) {
-        cfg.max_cognitive = v.as_u64()?
-    }
-    if (try c.field("max_nesting")).ok() is .Some(v) {
-        cfg.max_nesting = v.as_u64()?
-    }
-    if (try c.field("max_arguments")).ok() is .Some(v) {
-        cfg.max_arguments = v.as_u64()?
-    }
-    if (try c.field("max_lines")).ok() is .Some(v) {
-        cfg.max_lines = v.as_u64()?
-    }
-    if (try c.field("max_boolean_ops")).ok() is .Some(v) {
-        cfg.max_boolean_ops = v.as_u64()?
-    }
-    if (try c.field("max_line_width")).ok() is .Some(v) {
-        cfg.max_line_width = v.as_u64()?
-    }
-    if (try c.field("max_inline_struct_fields")).ok() is .Some(v) {
-        cfg.max_inline_struct_fields = v.as_u64()?
-    }
-    if (try c.field("min_let_else_lines")).ok() is .Some(v) {
-        cfg.min_let_else_lines = v.as_u64()?
-    }
-    if (try c.field("min_guard_lines")).ok() is .Some(v) {
-        cfg.min_guard_lines = v.as_u64()?
-    }
-    if (try c.field("max_enum_variant_bytes")).ok() is .Some(v) {
-        cfg.max_enum_variant_bytes = v.as_u64()?
-    }
-    if (try c.field("enum_skew_ratio")).ok() is .Some(v) {
-        cfg.enum_skew_ratio = v.as_u64()?
-    }
-    if (try c.field("min_padding_savings")).ok() is .Some(v) {
-        cfg.min_padding_savings = v.as_u64()?
-    }
-    if (try c.field("check_repr_c_padding")).ok() is .Some(v) {
-        cfg.check_repr_c_padding = v.as_bool()?
-    }
-    if (try c.field("pedantic")).ok() is .Some(v) {
-        cfg.pedantic = v.as_bool()?
-    }
-    if (try c.field("ignore_tests")).ok() is .Some(v) {
-        cfg.ignore_tests = v.as_bool()?
-    }
-    if (try c.field("allow")).ok() is .Some(arr) {
-        let arr_cur = arr
-        while arr_cur.next_elem()? is .Some(item) {
-            let code = item.as_str()?
-            if rule_by_code(code) is .Some(r) {
-                cfg.allow_rule(r)
-            }
-        }
-    }
-    if (try c.field("deny")).ok() is .Some(arr) {
-        let arr_cur = arr
-        while arr_cur.next_elem()? is .Some(item) {
-            let code = item.as_str()?
-            if rule_by_code(code) is .Some(r) {
-                cfg.deny_rule(r)
-            }
-        }
-    }
+    cfg.max_cyclomatic = read_json_u64(c, "max_cyclomatic", cfg.max_cyclomatic)?
+    cfg.max_cognitive = read_json_u64(c, "max_cognitive", cfg.max_cognitive)?
+    cfg.max_nesting = read_json_u64(c, "max_nesting", cfg.max_nesting)?
+    cfg.max_arguments = read_json_u64(c, "max_arguments", cfg.max_arguments)?
+    cfg.max_lines = read_json_u64(c, "max_lines", cfg.max_lines)?
+    cfg.max_boolean_ops = read_json_u64(c, "max_boolean_ops", cfg.max_boolean_ops)?
+    cfg.max_line_width = read_json_u64(c, "max_line_width", cfg.max_line_width)?
+    cfg.max_inline_struct_fields = read_json_u64(c, "max_inline_struct_fields", cfg.max_inline_struct_fields)?
+    cfg.min_let_else_lines = read_json_u64(c, "min_let_else_lines", cfg.min_let_else_lines)?
+    cfg.min_guard_lines = read_json_u64(c, "min_guard_lines", cfg.min_guard_lines)?
+    cfg.max_enum_variant_bytes = read_json_u64(c, "max_enum_variant_bytes", cfg.max_enum_variant_bytes)?
+    cfg.enum_skew_ratio = read_json_u64(c, "enum_skew_ratio", cfg.enum_skew_ratio)?
+    cfg.min_padding_savings = read_json_u64(c, "min_padding_savings", cfg.min_padding_savings)?
+    cfg.check_repr_c_padding = read_json_bool(c, "check_repr_c_padding", cfg.check_repr_c_padding)?
+    cfg.pedantic = read_json_bool(c, "pedantic", cfg.pedantic)?
+    cfg.ignore_tests = read_json_bool(c, "ignore_tests", cfg.ignore_tests)?
+    apply_json_rule_list(c, "allow", true, mut cfg)?
+    apply_json_rule_list(c, "deny", false, mut cfg)?
     cfg
 }
 
@@ -715,51 +611,52 @@ pub struct Suppressions {
     pub line_masks: Vec<u64>
 }
 
+priv fn parse_rule_mask(csv: str) -> u64 {
+    let mask: u64 = 0
+    for part in csv.split(",") {
+        let code = part.trim()
+        if code == "all" {
+            return ALL_RULES_MASK
+        }
+        if rule_by_code(code) is .Some(r) {
+            mask |= r.bit()
+        }
+    }
+    mask
+}
+
+priv fn apply_suppression_comment(src: str, tok: Token, mut file_mask: u64, mut line_masks: Vec<u64>) {
+    let body = tok.text(src).trim()
+    if !body.starts_with("//") {
+        return
+    }
+    let rest = body[2..body.len()].trim()
+    if !rest.starts_with("centrifuge:") {
+        return
+    }
+    let directive = rest[11..rest.len()].trim()
+    if directive.starts_with("allow-file(") && directive.ends_with(")") {
+        file_mask |= parse_rule_mask(directive[11..directive.len() - 1].clone())
+        return
+    }
+    if !directive.starts_with("allow(") || !directive.ends_with(")") {
+        return
+    }
+    let mask = parse_rule_mask(directive[6..directive.len() - 1].clone())
+    if tok.line < line_masks.len() {
+        line_masks[tok.line] |= mask
+    }
+    if tok.line + 1 < line_masks.len() {
+        line_masks[tok.line + 1] |= mask
+    }
+}
+
 pub fn parse_suppressions(src: str, tokens: [Token], total_lines: u64) -> Suppressions {
     let file_mask: u64 = 0
     let line_masks = Vec.filled<u64>(total_lines + 3, 0)
     for tok in tokens {
-        if !(tok.kind is .LineComment) {
-            continue
-        }
-        let body = tok.text(src).trim()
-        if !body.starts_with("//") {
-            continue
-        }
-        let rest = body[2..body.len()].trim()
-        if !rest.starts_with("centrifuge:") {
-            continue
-        }
-        let directive = rest[11..rest.len()].trim()
-        if directive.starts_with("allow-file(") && directive.ends_with(")") {
-            let inner = directive[11..directive.len() - 1].clone()
-            for part in inner.split(",") {
-                let code = part.trim()
-                if code == "all" {
-                    file_mask = ALL_RULES_MASK
-                } else if rule_by_code(code) is .Some(r) {
-                    file_mask = file_mask | r.bit()
-                }
-            }
-        } else if directive.starts_with("allow(") && directive.ends_with(")") {
-            let inner = directive[6..directive.len() - 1].clone()
-            let mask: u64 = 0
-            for part in inner.split(",") {
-                let code = part.trim()
-                if code == "all" {
-                    mask = ALL_RULES_MASK
-                } else if rule_by_code(code) is .Some(r) {
-                    mask = mask | r.bit()
-                }
-            }
-            if mask != 0 {
-                if tok.line < line_masks.len() {
-                    line_masks[tok.line] = line_masks[tok.line] | mask
-                }
-                if tok.line + 1 < line_masks.len() {
-                    line_masks[tok.line + 1] = line_masks[tok.line + 1] | mask
-                }
-            }
+        if tok.kind is .LineComment {
+            apply_suppression_comment(src, tok, mut file_mask, mut line_masks)
         }
     }
     Suppressions { file_mask, line_masks }

@@ -1,22 +1,28 @@
 /// Safe mechanical autofix engine for `centrifuge --fix`.
 ///
 /// Applies non-overlapping byte-span rewrites in a single O(N) splice pass for rules with
-/// unambiguous, semantics-preserving transformations:
-/// - `legacy_semicolon`: removes trailing `;`
-/// - `legacy_len_field`: rewrites `.len` -> `.len()`
-/// - `legacy_attr_eq`: rewrites `@attr(key = val)` -> `@attr(key: val)`
-/// - `legacy_option_variant`: rewrites `Option.Some { value: x }` / `Result.Ok` / `Result.Err`
-/// - `bool_comparison`: simplifies `x == true`, `x != false`, `x == false`, `x != true`
-/// - `manual_compound_assign`: simplifies `x = x + y` -> `x += y`
-/// - `redundant_return`: removes trailing `return ` at end of function body
-/// - `collapsible_else_if`: collapses `else { if ... }` -> `else if ...`
+/// unambiguous, semantics-preserving transformations.
 namespace centrifuge
 
 /// Result of running autofix on one source string.
 pub struct FixResult {
     pub text: str
-    pub applied: u64
     pub edits: Vec<FixEdit>
+    pub applied: u64
+}
+
+priv struct FixContext {
+    src: str
+    tokens: Vec<Token>
+    pair: Vec<u64>
+    cfg: Config
+    sup: Suppressions
+    fn_mask: u64 = 0
+}
+
+@inline
+priv fn fix_allowed(ctx: FixContext, rule: RuleId, line: u64) -> bool {
+    ctx.cfg.is_enabled(rule) && ((ctx.sup.line_mask(line) | ctx.fn_mask) & rule.bit()) == 0
 }
 
 /// Computes and applies all safe mechanical autofixes enabled by `cfg` on `src`.
@@ -25,28 +31,36 @@ pub fn fix_source(file: str, src: str, cfg: Config) -> FixResult {
     if cfg.ignore_tests && is_test_file {
         return FixResult {
             text: src.clone()
-            applied: 0
             edits: []
+            applied: 0
         }
     }
     let tokens = tokenize(src)
     let pair = compute_pairs(tokens)
     let line_spans = compute_line_spans(src)
     let sup = parse_suppressions(src, tokens, line_spans.len())
+    let ctx = FixContext {
+        src: src.clone()
+        tokens
+        pair
+        cfg: cfg.clone()
+        sup
+    }
     let edits: Vec<FixEdit> = []
 
-    collect_file_fixes(src, tokens, pair, cfg, sup, mut edits)
-    collect_fn_fixes(src, tokens, pair, cfg, sup, mut edits)
-
+    collect_file_fixes(ctx, mut edits)
+    collect_fn_fixes(mut ctx, mut edits)
     if edits.len() == 0 {
         return FixResult {
             text: src.clone()
-            applied: 0
             edits: []
+            applied: 0
         }
     }
+    splice_edits(src, move edits)
+}
 
-    // Sort edits by ascending start offset (keeping outermost edit first on ties).
+priv fn splice_edits(src: str, move edits: Vec<FixEdit>) -> FixResult {
     edits.sort_by { a, b =>
         if a.lo < b.lo {
             .Less
@@ -60,8 +74,6 @@ pub fn fix_source(file: str, src: str, cfg: Config) -> FixResult {
             .Equal
         }
     }
-
-    // Apply non-overlapping edits in a single O(N) byte splice.
     let bytes: [u8] = src
     let out = std.bytes.Bytes.with_capacity(bytes.len() + 64)
     let kept: Vec<FixEdit> = []
@@ -82,399 +94,456 @@ pub fn fix_source(file: str, src: str, cfg: Config) -> FixResult {
     let applied = kept.len()
     FixResult {
         text
-        applied
         edits: kept
+        applied
     }
 }
 
-@inline
-priv fn fix_allowed(cfg: Config, sup: Suppressions, fn_mask: u64, rule: RuleId, line: u64) -> bool {
-    cfg.is_enabled(rule) && ((sup.line_mask(line) | fn_mask) & rule.bit()) == 0
-}
+// ---------------------------------------------------------------------------
+// File-level autofix rules
+// ---------------------------------------------------------------------------
 
-priv fn collect_file_fixes(
-    src: str,
-    tokens: [Token],
-    pair: [u64],
-    cfg: Config,
-    sup: Suppressions,
-    mut edits: Vec<FixEdit>,
-) {
-    let n = tokens.len()
+priv fn collect_file_fixes(ctx: FixContext, mut edits: Vec<FixEdit>) {
+    let n = ctx.tokens.len()
     let bracket_depth: u64 = 0
     let i: u64 = 0
     while i < n {
-        let tok = tokens[i]
-
-        // 1. `legacy_semicolon`: trailing `;` outside `[...]` and not chaining same-line statements.
-        if tok.kind is .LBracket {
-            bracket_depth += 1
-        } else if tok.kind is .RBracket && bracket_depth > 0 {
-            bracket_depth -= 1
-        } else if tok.kind is .Semi && bracket_depth == 0 {
-            let nxt = next_code(tokens, i)
-            let same_line_stmt = nxt != NO_PAIR
-                && tokens[nxt].line == tok.line
-                && !(tokens[nxt].kind is .RBrace | .RParen | .RBracket | .Semi)
-            if !same_line_stmt && fix_allowed(cfg, sup, 0, .LegacySemicolon, tok.line) {
-                edits.push(FixEdit {
-                    rule: .LegacySemicolon
-                    line: tok.line
-                    lo: tok.lo
-                    hi: tok.hi
-                    replacement: ""
-                })
-            }
+        let tok = ctx.tokens[i]
+        match tok.kind {
+            .LBracket => bracket_depth += 1
+            .RBracket => if bracket_depth > 0 { bracket_depth -= 1 }
+            .Semi => if bracket_depth == 0 { fix_legacy_semicolon(ctx, i, mut edits) }
+            .Dot => fix_legacy_len(ctx, i, mut edits)
+            .At => fix_legacy_attr_eq(ctx, i, mut edits)
+            .Ident => fix_legacy_option_variant(ctx, i, mut edits)
+            _ => {}
         }
-
-        // 2. `legacy_len_field`: `.len` -> `.len()`.
-        if tok.kind is .Dot && i + 1 < n && tokens[i + 1].kind is .Ident && tokens[i + 1].text(src) == "len" {
-            let after = next_code(tokens, i + 1)
-            let is_call = after != NO_PAIR && tokens[after].kind is .LParen
-            let is_assign = after != NO_PAIR && (tokens[after].kind is .Eq | .PlusEq | .MinusEq | .Colon)
-            if !is_call && !is_assign && fix_allowed(cfg, sup, 0, .LegacyLenField, tokens[i + 1].line) {
-                edits.push(FixEdit {
-                    rule: .LegacyLenField
-                    line: tokens[i + 1].line
-                    lo: tokens[i + 1].lo
-                    hi: tokens[i + 1].hi
-                    replacement: "len()"
-                })
-            }
-        }
-
-        // 3. `legacy_attr_eq`: `@attr(key = val)` -> `@attr(key: val)`.
-        if tok.kind is .At {
-            let j = i + 1
-            while j < n && (tokens[j].kind is .Ident | .Dot) {
-                j += 1
-            }
-            if j < n && tokens[j].kind is .LParen {
-                let close = pair[j]
-                if close != NO_PAIR {
-                    let k = j + 1
-                    while k < close {
-                        if tokens[k].kind is .Eq {
-                            let prev = prev_code(tokens, k)
-                            if prev != NO_PAIR
-                                && tokens[prev].kind is .Ident
-                                && fix_allowed(cfg, sup, 0, .LegacyAttrEq, tokens[k].line) {
-                                // Replace ` =` (including leading space before `=`) with `:`.
-                                let eq_lo = tokens[prev].hi
-                                edits.push(FixEdit {
-                                    rule: .LegacyAttrEq
-                                    line: tokens[k].line
-                                    lo: eq_lo
-                                    hi: tokens[k].hi
-                                    replacement: ":"
-                                })
-                            }
-                        }
-                        k += 1
-                    }
-                }
-            }
-        }
-
-        // 4. `legacy_option_variant`: `Option.Some { value: x }` -> `.Some(x)`.
-        if i + 5 < n
-            && tok.kind is .Ident
-            && tokens[i + 1].kind is .Dot
-            && tokens[i + 2].kind is .Ident
-            && tokens[i + 3].kind is .LBrace
-            && tokens[i + 4].kind is .Ident
-            && tokens[i + 5].kind is .Colon {
-            let ty = tok.text(src)
-            let variant = tokens[i + 2].text(src)
-            let field = tokens[i + 4].text(src)
-            let is_legacy = (ty == "Option" && variant == "Some" && field == "value")
-                || (ty == "Result" && variant == "Ok" && field == "value")
-                || (ty == "Result" && variant == "Err" && field == "error")
-            if is_legacy && fix_allowed(cfg, sup, 0, .LegacyOptionVariant, tok.line) {
-                let close = pair[i + 3]
-                if close != NO_PAIR && close > i + 6 {
-                    let inner_lo = tokens[i + 6].lo
-                    let inner_hi = tokens[close - 1].hi
-                    if inner_lo <= inner_hi {
-                        let inner_text = src[inner_lo..inner_hi].trim()
-                        edits.push(FixEdit {
-                            rule: .LegacyOptionVariant
-                            line: tok.line
-                            lo: tok.lo
-                            hi: tokens[close].hi
-                            replacement: ".$variant($inner_text)"
-                        })
-                    }
-                }
-            }
-        }
-
         i += 1
     }
 }
 
-priv fn collect_fn_fixes(
-    src: str,
-    tokens: [Token],
-    pair: [u64],
-    cfg: Config,
-    sup: Suppressions,
-    mut edits: Vec<FixEdit>,
-) {
-    let n = tokens.len()
+priv fn fix_legacy_semicolon(ctx: FixContext, i: u64, mut edits: Vec<FixEdit>) {
+    let tok = ctx.tokens[i]
+    let nxt = next_code(ctx.tokens, i)
+    let same_line_stmt = nxt != NO_PAIR
+        && ctx.tokens[nxt].line == tok.line
+        && !(ctx.tokens[nxt].kind is .RBrace | .RParen | .RBracket | .Semi)
+    if same_line_stmt || !fix_allowed(ctx, .LegacySemicolon, tok.line) {
+        return
+    }
+    edits.push(FixEdit {
+        rule: .LegacySemicolon
+        line: tok.line
+        lo: tok.lo
+        hi: tok.hi
+        replacement: ""
+    })
+}
+
+priv fn fix_legacy_len(ctx: FixContext, i: u64, mut edits: Vec<FixEdit>) {
+    if i + 1 >= ctx.tokens.len() {
+        return
+    }
+    let len_tok = ctx.tokens[i + 1]
+    if !(len_tok.kind is .Ident) || len_tok.text(ctx.src) != "len" {
+        return
+    }
+    let after = next_code(ctx.tokens, i + 1)
+    if after != NO_PAIR && (ctx.tokens[after].kind is .LParen | .Eq | .PlusEq | .MinusEq | .Colon) {
+        return
+    }
+    if !fix_allowed(ctx, .LegacyLenField, len_tok.line) {
+        return
+    }
+    edits.push(FixEdit {
+        rule: .LegacyLenField
+        line: len_tok.line
+        lo: len_tok.lo
+        hi: len_tok.hi
+        replacement: "len()"
+    })
+}
+
+priv fn fix_legacy_attr_eq(ctx: FixContext, i: u64, mut edits: Vec<FixEdit>) {
+    let n = ctx.tokens.len()
+    let j = i + 1
+    while j < n && (ctx.tokens[j].kind is .Ident | .Dot) {
+        j += 1
+    }
+    if j >= n || !(ctx.tokens[j].kind is .LParen) {
+        return
+    }
+    let close = ctx.pair[j]
+    if close == NO_PAIR {
+        return
+    }
+    let k = j + 1
+    while k < close {
+        if ctx.tokens[k].kind is .Eq {
+            let prev = prev_code(ctx.tokens, k)
+            if prev != NO_PAIR && ctx.tokens[prev].kind is .Ident && fix_allowed(ctx, .LegacyAttrEq, ctx.tokens[k].line) {
+                edits.push(FixEdit {
+                    rule: .LegacyAttrEq
+                    line: ctx.tokens[k].line
+                    lo: ctx.tokens[prev].hi
+                    hi: ctx.tokens[k].hi
+                    replacement: ":"
+                })
+            }
+        }
+        k += 1
+    }
+}
+
+priv fn fix_legacy_option_variant(ctx: FixContext, i: u64, mut edits: Vec<FixEdit>) {
+    if i + 5 >= ctx.tokens.len() {
+        return
+    }
+    let tok = ctx.tokens[i]
+    if !(ctx.tokens[i + 1].kind is .Dot && ctx.tokens[i + 2].kind is .Ident && ctx.tokens[i + 3].kind is .LBrace) {
+        return
+    }
+    if !(ctx.tokens[i + 4].kind is .Ident && ctx.tokens[i + 5].kind is .Colon) {
+        return
+    }
+    let ty = tok.text(ctx.src)
+    let variant = ctx.tokens[i + 2].text(ctx.src)
+    let field = ctx.tokens[i + 4].text(ctx.src)
+    let legacy = (ty == "Option" && variant == "Some" && field == "value")
+        || (ty == "Result" && variant == "Ok" && field == "value")
+        || (ty == "Result" && variant == "Err" && field == "error")
+    if !legacy || !fix_allowed(ctx, .LegacyOptionVariant, tok.line) {
+        return
+    }
+    let close = ctx.pair[i + 3]
+    if close == NO_PAIR || close <= i + 6 {
+        return
+    }
+    let inner_lo = ctx.tokens[i + 6].lo
+    let inner_hi = ctx.tokens[close - 1].hi
+    if inner_lo > inner_hi {
+        return
+    }
+    let inner_text = ctx.src[inner_lo..inner_hi].trim()
+    edits.push(FixEdit {
+        rule: .LegacyOptionVariant
+        line: tok.line
+        lo: tok.lo
+        hi: ctx.tokens[close].hi
+        replacement: ".$variant($inner_text)"
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Function-body autofix rules
+// ---------------------------------------------------------------------------
+
+priv fn collect_fn_fixes(mut ctx: FixContext, mut edits: Vec<FixEdit>) {
+    let n = ctx.tokens.len()
     let i: u64 = 0
     while i < n {
-        if tokens[i].kind is .Ident && tokens[i].text(src) == "fn" {
-            let nxt = next_code(tokens, i)
-            if nxt != NO_PAIR && tokens[nxt].kind is .Ident {
-                if let_find_fn_body(src, tokens, pair, i) is .Some((fn_line, open, close)) {
-                    let fn_mask = sup.line_mask(fn_line)
-                    collect_body_fixes(src, tokens, pair, cfg, sup, fn_mask, open, close, mut edits)
-                    i = close + 1
-                    continue
-                }
-            }
+        if !(ctx.tokens[i].kind is .Ident) || ctx.tokens[i].text(ctx.src) != "fn" {
+            i += 1
+            continue
         }
-        i += 1
+        let nxt = next_code(ctx.tokens, i)
+        if nxt == NO_PAIR || !(ctx.tokens[nxt].kind is .Ident) {
+            i += 1
+            continue
+        }
+        let .Some((fn_line, open, close)) = find_fn_body_span(ctx, i) else {
+            i += 1
+            continue
+        }
+        ctx.fn_mask = ctx.sup.line_mask(fn_line)
+        collect_body_fixes(ctx, open, close, mut edits)
+        ctx.fn_mask = 0
+        i = close + 1
     }
 }
 
-priv fn let_find_fn_body(src: str, tokens: [Token], pair: [u64], fn_idx: u64) -> Option<(u64, u64, u64)> {
+priv fn skip_fn_header_generics(tokens: [Token], start: u64) -> Option<u64> {
     let n = tokens.len()
-    let i = next_code(tokens, fn_idx)
+    let d: u64 = 1
+    let i = start + 1
+    while i < n && d > 0 {
+        match tokens[i].kind {
+            .Lt => d += 1
+            .Gt => d -= 1
+            .LBrace | .Semi => return .None
+            _ => {}
+        }
+        i += 1
+    }
+    .Some(i)
+}
+
+priv fn find_fn_body_span(ctx: FixContext, fn_idx: u64) -> Option<(u64, u64, u64)> {
+    let n = ctx.tokens.len()
+    let i = next_code(ctx.tokens, fn_idx)
     if i == NO_PAIR {
         return .None
     }
-    while i < n && !(tokens[i].kind is .LParen | .LBrace | .Semi) {
-        if tokens[i].kind is .Lt {
-            let d: u64 = 1
-            i += 1
-            while i < n && d > 0 {
-                if tokens[i].kind is .Lt {
-                    d += 1
-                } else if tokens[i].kind is .Gt {
-                    d -= 1
-                } else if tokens[i].kind is .LBrace | .Semi {
-                    return .None
-                }
-                i += 1
-            }
+    while i < n && !(ctx.tokens[i].kind is .LParen | .LBrace | .Semi) {
+        if ctx.tokens[i].kind is .Lt {
+            let .Some(after) = skip_fn_header_generics(ctx.tokens, i) else { return .None }
+            i = after
             continue
         }
         i += 1
     }
-    if i >= n || !(tokens[i].kind is .LParen) {
+    if i >= n || !(ctx.tokens[i].kind is .LParen) {
         return .None
     }
-    let pclose = pair[i]
+    let pclose = ctx.pair[i]
     if pclose == NO_PAIR {
         return .None
     }
-    let cur = pclose + 1
+    let .Some(open) = scan_to_fn_brace(ctx, pclose + 1) else { return .None }
+    let close = ctx.pair[open]
+    if close == NO_PAIR {
+        return .None
+    }
+    .Some((ctx.tokens[fn_idx].line, open, close))
+}
+
+priv fn skip_clause_brace_fix(ctx: FixContext, cur: u64) -> Option<u64> {
+    let nb = next_code(ctx.tokens, cur)
+    if nb == NO_PAIR || !(ctx.tokens[nb].kind is .LBrace) {
+        return .None
+    }
+    let m = ctx.pair[nb]
+    if m == NO_PAIR { .None } else {
+        .Some(m + 1)
+    }
+}
+
+priv fn scan_to_fn_brace(ctx: FixContext, start: u64) -> Option<u64> {
+    let n = ctx.tokens.len()
+    let cur = start
     while cur < n {
-        let tok = tokens[cur]
+        let tok = ctx.tokens[cur]
         if tok.is_comment() {
             cur += 1
             continue
         }
-        if tok.kind is .Semi | .RBrace {
-            return .None
-        }
-        if tok.kind is .LParen | .LBracket {
-            let m = pair[cur]
-            if m == NO_PAIR {
-                return .None
-            }
-            cur = m + 1
-            continue
-        }
-        if tok.kind is .Ident {
-            let w = tok.text(src)
-            if w == "needs" || w == "fails" || w == "ensures" {
-                let nb = next_code(tokens, cur)
-                if nb != NO_PAIR && tokens[nb].kind is .LBrace {
-                    let m = pair[nb]
-                    if m == NO_PAIR {
-                        return .None
-                    }
-                    cur = m + 1
-                    continue
+        match tok.kind {
+            .Semi | .RBrace => return .None
+            .LBrace => return .Some(cur)
+            .LParen | .LBracket => {
+                if ctx.pair[cur] == NO_PAIR {
+                    return .None
                 }
+                cur = ctx.pair[cur] + 1
+                continue
             }
-        }
-        if tok.kind is .LBrace {
-            let close = pair[cur]
-            if close == NO_PAIR {
-                return .None
+            .Ident if is_clause_kw(tok.text(ctx.src)) => {
+                let .Some(after) = skip_clause_brace_fix(ctx, cur) else { return .None }
+                cur = after
+                continue
             }
-            return .Some((tokens[fn_idx].line, cur, close))
+            _ => {}
         }
         cur += 1
     }
     .None
 }
 
-priv fn collect_body_fixes(
-    src: str,
-    tokens: [Token],
-    pair: [u64],
-    cfg: Config,
-    sup: Suppressions,
-    fn_mask: u64,
-    open: u64,
-    close: u64,
-    mut edits: Vec<FixEdit>,
-) {
+priv fn is_clause_kw(w: view str) -> bool {
+    w == "needs" || w == "fails" || w == "ensures"
+}
+
+priv fn collect_body_fixes(ctx: FixContext, open: u64, close: u64, mut edits: Vec<FixEdit>) {
     let i = open + 1
     while i < close {
-        let tok = tokens[i]
-
-        // 5. `bool_comparison`: `x == true` / `x != false` -> `x`, `x == false` / `x != true` -> `!x`.
-        if (tok.kind is .EqEq | .NotEq) && fix_allowed(cfg, sup, fn_mask, .BoolComparison, tok.line) {
-            let prev = prev_code(tokens, i)
-            let nxt = next_code(tokens, i)
-            if prev != NO_PAIR && nxt != NO_PAIR && nxt < close {
-                let rhs = tokens[nxt].text(src)
-                if tokens[nxt].kind is .Ident && (rhs == "true" || rhs == "false") {
-                    let negate = (tok.kind is .EqEq && rhs == "false") || (tok.kind is .NotEq && rhs == "true")
-                    if !negate {
-                        edits.push(FixEdit {
-                            rule: .BoolComparison
-                            line: tok.line
-                            lo: tokens[prev].hi
-                            hi: tokens[nxt].hi
-                            replacement: ""
-                        })
-                    } else if tokens[prev].kind is .Ident {
-                        // Safe negation when LHS is a simple identifier (not a complex field/call chain).
-                        let pp = prev_code(tokens, prev)
-                        let simple_lhs = pp == NO_PAIR || !(tokens[pp].kind is .Dot | .RParen | .RBracket)
-                        if simple_lhs {
-                            let name = tokens[prev].text(src)
-                            edits.push(FixEdit {
-                                rule: .BoolComparison
-                                line: tok.line
-                                lo: tokens[prev].lo
-                                hi: tokens[nxt].hi
-                                replacement: "!$name"
-                            })
-                        }
-                    }
+        let tok = ctx.tokens[i]
+        match tok.kind {
+            .EqEq | .NotEq => fix_bool_comparison(ctx, i, close, mut edits)
+            .Ident => {
+                fix_manual_compound_assign(ctx, i, close, mut edits)
+                if tok.text(ctx.src) == "else" {
+                    fix_collapsible_else_if(ctx, i, close, mut edits)
                 }
             }
+            _ => {}
         }
-
-        // 6. `manual_compound_assign`: `x = x + y` -> `x += y`.
-        if tok.kind is .Ident && fix_allowed(cfg, sup, fn_mask, .ManualCompoundAssign, tok.line) {
-            let prev = prev_code(tokens, i)
-            let ok_prev = prev == NO_PAIR
-                || (!(tokens[prev].kind is .Dot) && !(tokens[prev].kind is .Ident && tokens[prev].text(src) == "let"))
-            if ok_prev {
-                let eq_idx = next_code(tokens, i)
-                if eq_idx != NO_PAIR && eq_idx < close && tokens[eq_idx].kind is .Eq {
-                    let rhs1 = next_code(tokens, eq_idx)
-                    if rhs1 != NO_PAIR
-                        && rhs1 < close
-                        && tokens[rhs1].kind is .Ident
-                        && tokens[rhs1].text(src) == tok.text(src) {
-                        let op_idx = next_code(tokens, rhs1)
-                        if op_idx != NO_PAIR && op_idx < close {
-                            let compound = match tokens[op_idx].kind {
-                                .Plus => "+="
-                                .Minus => "-="
-                                .Star => "*="
-                                .Slash => "/="
-                                .Percent => "%="
-                                .Amp => "&="
-                                .Pipe => "|="
-                                .Caret => "^="
-                                .LtLt => "<<="
-                                .GtGt => ">>="
-                                _ => ""
-                            }
-                            if compound != "" {
-                                // Only rewrite when RHS is a single simple operand on the same line (no precedence hazard).
-                                let rhs2 = next_code(tokens, op_idx)
-                                if rhs2 != NO_PAIR && rhs2 < close && tokens[rhs2].line == tok.line {
-                                    let after_rhs2 = next_code(tokens, rhs2)
-                                    let ends_clean = after_rhs2 == NO_PAIR
-                                        || after_rhs2 >= close
-                                        || tokens[after_rhs2].line > tok.line
-                                        || tokens[after_rhs2].kind is .Semi | .RBrace
-                                    if ends_clean {
-                                        edits.push(FixEdit {
-                                            rule: .ManualCompoundAssign
-                                            line: tok.line
-                                            lo: tokens[eq_idx].lo
-                                            hi: tokens[op_idx].hi
-                                            replacement: compound
-                                        })
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 7. `collapsible_else_if`: `else { if ... { ... } }` -> `else if ... { ... }` (when inner `if` has no trailing `else` or comments).
-        if tok.kind is .Ident && tok.text(src) == "else" && fix_allowed(cfg, sup, fn_mask, .CollapsibleElseIf, tok.line) {
-            let lb = next_code(tokens, i)
-            if lb != NO_PAIR && lb < close && tokens[lb].kind is .LBrace {
-                let rb = pair[lb]
-                if rb != NO_PAIR && rb < close {
-                    let inner = next_code(tokens, lb)
-                    if inner != NO_PAIR && inner < rb && tokens[inner].kind is .Ident && tokens[inner].text(src) == "if" {
-                        // Find single `if` block inside `else { ... }` with no comments between `{` and `if` or after `}`.
-                        let ib = find_simple_cond_brace(tokens, pair, inner + 1, rb)
-                        if ib != NO_PAIR && ib < rb {
-                            let ic = pair[ib]
-                            if ic != NO_PAIR && ic < rb && next_code(tokens, ic) == rb {
-                                let no_outer_comments = lb + 1 == inner && ic + 1 == rb
-                                if no_outer_comments {
-                                    // Replace `{ ... if` with `if` and remove closing `}` + its whitespace.
-                                    edits.push(FixEdit {
-                                        rule: .CollapsibleElseIf
-                                        line: tok.line
-                                        lo: tokens[lb].lo
-                                        hi: tokens[inner].lo
-                                        replacement: ""
-                                    })
-                                    edits.push(FixEdit {
-                                        rule: .CollapsibleElseIf
-                                        line: tokens[rb].line
-                                        lo: tokens[ic].hi
-                                        hi: tokens[rb].hi
-                                        replacement: ""
-                                    })
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         i += 1
     }
+    fix_redundant_return(ctx, open, close, mut edits)
+}
 
-    // 8. `redundant_return`: trailing `return expr` as final top-level statement of function body.
-    let last_stmt = find_last_top_stmt(src, tokens, pair, open, close)
-    if last_stmt != NO_PAIR && tokens[last_stmt].kind is .Ident && tokens[last_stmt].text(src) == "return" {
-        let nxt = next_code(tokens, last_stmt)
-        if nxt != NO_PAIR && nxt < close && tokens[nxt].line == tokens[last_stmt].line {
-            if fix_allowed(cfg, sup, fn_mask, .RedundantReturn, tokens[last_stmt].line) {
-                edits.push(FixEdit {
-                    rule: .RedundantReturn
-                    line: tokens[last_stmt].line
-                    lo: tokens[last_stmt].lo
-                    hi: tokens[nxt].lo
-                    replacement: ""
-                })
-            }
-        }
+priv fn fix_bool_comparison(ctx: FixContext, i: u64, close: u64, mut edits: Vec<FixEdit>) {
+    let tok = ctx.tokens[i]
+    if !fix_allowed(ctx, .BoolComparison, tok.line) {
+        return
     }
+    let prev = prev_code(ctx.tokens, i)
+    let nxt = next_code(ctx.tokens, i)
+    if prev == NO_PAIR || nxt == NO_PAIR || nxt >= close || !(ctx.tokens[nxt].kind is .Ident) {
+        return
+    }
+    let rhs = ctx.tokens[nxt].text(ctx.src)
+    if rhs != "true" && rhs != "false" {
+        return
+    }
+    let negate = (tok.kind is .EqEq && rhs == "false") || (tok.kind is .NotEq && rhs == "true")
+    if !negate {
+        edits.push(FixEdit {
+            rule: .BoolComparison
+            line: tok.line
+            lo: ctx.tokens[prev].hi
+            hi: ctx.tokens[nxt].hi
+            replacement: ""
+        })
+        return
+    }
+    if !(ctx.tokens[prev].kind is .Ident) {
+        return
+    }
+    let pp = prev_code(ctx.tokens, prev)
+    if pp != NO_PAIR && (ctx.tokens[pp].kind is .Dot | .RParen | .RBracket) {
+        return
+    }
+    let name = ctx.tokens[prev].text(ctx.src)
+    edits.push(FixEdit {
+        rule: .BoolComparison
+        line: tok.line
+        lo: ctx.tokens[prev].lo
+        hi: ctx.tokens[nxt].hi
+        replacement: "!$name"
+    })
+}
+
+priv fn compound_op_for(k: TokKind) -> str {
+    match k {
+        .Plus => "+="
+        .Minus => "-="
+        .Star => "*="
+        .Slash => "/="
+        .Percent => "%="
+        .Amp => "&="
+        .Pipe => "|="
+        .Caret => "^="
+        .LtLt => "<<="
+        .GtGt => ">>="
+        _ => ""
+    }
+}
+
+priv fn assign_rhs_ends_cleanly(ctx: FixContext, op_idx: u64, close: u64, line: u64) -> bool {
+    let rhs2 = next_code(ctx.tokens, op_idx)
+    if rhs2 == NO_PAIR || rhs2 >= close || ctx.tokens[rhs2].line != line {
+        return false
+    }
+    let after = next_code(ctx.tokens, rhs2)
+    after == NO_PAIR || after >= close || ctx.tokens[after].line > line || ctx.tokens[after].kind is .Semi | .RBrace
+}
+
+priv fn fix_manual_compound_assign(ctx: FixContext, i: u64, close: u64, mut edits: Vec<FixEdit>) {
+    let tok = ctx.tokens[i]
+    if !fix_allowed(ctx, .ManualCompoundAssign, tok.line) {
+        return
+    }
+    let prev = prev_code(ctx.tokens, i)
+    let bad_prev = prev != NO_PAIR
+        && (ctx.tokens[prev].kind is .Dot
+            || (ctx.tokens[prev].kind is .Ident && ctx.tokens[prev].text(ctx.src) == "let"))
+    if bad_prev {
+        return
+    }
+    let eq_idx = next_code(ctx.tokens, i)
+    if eq_idx == NO_PAIR || eq_idx >= close || !(ctx.tokens[eq_idx].kind is .Eq) {
+        return
+    }
+    let rhs1 = next_code(ctx.tokens, eq_idx)
+    if rhs1 == NO_PAIR
+        || rhs1 >= close
+        || !(ctx.tokens[rhs1].kind is .Ident)
+        || ctx.tokens[rhs1].text(ctx.src) != tok.text(ctx.src) {
+        return
+    }
+    let op_idx = next_code(ctx.tokens, rhs1)
+    if op_idx == NO_PAIR || op_idx >= close {
+        return
+    }
+    let compound = compound_op_for(ctx.tokens[op_idx].kind)
+    if compound == "" || !assign_rhs_ends_cleanly(ctx, op_idx, close, tok.line) {
+        return
+    }
+    edits.push(FixEdit {
+        rule: .ManualCompoundAssign
+        line: tok.line
+        lo: ctx.tokens[eq_idx].lo
+        hi: ctx.tokens[op_idx].hi
+        replacement: compound
+    })
+}
+
+priv fn fix_collapsible_else_if(ctx: FixContext, i: u64, close: u64, mut edits: Vec<FixEdit>) {
+    let tok = ctx.tokens[i]
+    if !fix_allowed(ctx, .CollapsibleElseIf, tok.line) {
+        return
+    }
+    let lb = next_code(ctx.tokens, i)
+    if lb == NO_PAIR || lb >= close || !(ctx.tokens[lb].kind is .LBrace) {
+        return
+    }
+    let rb = ctx.pair[lb]
+    if rb == NO_PAIR || rb >= close {
+        return
+    }
+    let inner = next_code(ctx.tokens, lb)
+    if inner == NO_PAIR || inner >= rb || !(ctx.tokens[inner].kind is .Ident) || ctx.tokens[inner].text(ctx.src) != "if" {
+        return
+    }
+    let ib = find_simple_cond_brace(ctx.tokens, ctx.pair, inner + 1, rb)
+    if ib == NO_PAIR || ib >= rb {
+        return
+    }
+    let ic = ctx.pair[ib]
+    if ic == NO_PAIR || ic >= rb || next_code(ctx.tokens, ic) != rb {
+        return
+    }
+    if lb + 1 != inner || ic + 1 != rb {
+        return
+    }
+    edits.push(FixEdit {
+        rule: .CollapsibleElseIf
+        line: tok.line
+        lo: ctx.tokens[lb].lo
+        hi: ctx.tokens[inner].lo
+        replacement: ""
+    })
+    edits.push(FixEdit {
+        rule: .CollapsibleElseIf
+        line: ctx.tokens[rb].line
+        lo: ctx.tokens[ic].hi
+        hi: ctx.tokens[rb].hi
+        replacement: ""
+    })
+}
+
+priv fn fix_redundant_return(ctx: FixContext, open: u64, close: u64, mut edits: Vec<FixEdit>) {
+    let last_stmt = find_last_top_stmt(ctx.src, ctx.tokens, ctx.pair, open, close)
+    if last_stmt == NO_PAIR
+        || !(ctx.tokens[last_stmt].kind is .Ident)
+        || ctx.tokens[last_stmt].text(ctx.src) != "return" {
+        return
+    }
+    let nxt = next_code(ctx.tokens, last_stmt)
+    if nxt == NO_PAIR || nxt >= close || ctx.tokens[nxt].line != ctx.tokens[last_stmt].line {
+        return
+    }
+    if !fix_allowed(ctx, .RedundantReturn, ctx.tokens[last_stmt].line) {
+        return
+    }
+    edits.push(FixEdit {
+        rule: .RedundantReturn
+        line: ctx.tokens[last_stmt].line
+        lo: ctx.tokens[last_stmt].lo
+        hi: ctx.tokens[nxt].lo
+        replacement: ""
+    })
 }
 
 priv fn find_simple_cond_brace(tokens: [Token], pair: [u64], start: u64, limit: u64) -> u64 {
@@ -500,7 +569,22 @@ priv fn find_simple_cond_brace(tokens: [Token], pair: [u64], start: u64, limit: 
     NO_PAIR
 }
 
-priv fn find_last_top_stmt(src: str, tokens: [Token], pair: [u64], open: u64, close: u64) -> u64 {
+priv fn stmt_starts_after_newline(src: str, tokens: [Token], i: u64) -> bool {
+    let tok = tokens[i]
+    if tok.kind is .AmpAmp | .PipePipe | .QuestionQuestion | .Dot {
+        return false
+    }
+    if tok.kind is .Ident && (tok.text(src) == "else" || tok.text(src) == "catch") {
+        return false
+    }
+    let prev = prev_code(tokens, i)
+    if prev == NO_PAIR {
+        return true
+    }
+    !(tokens[prev].kind is .Eq | .Plus | .Minus | .Star | .Slash | .AmpAmp | .PipePipe | .QuestionQuestion | .Comma | .Colon | .Dot)
+}
+
+pub fn find_last_top_stmt(src: str, tokens: [Token], pair: [u64], open: u64, close: u64) -> u64 {
     let last_stmt = NO_PAIR
     let i = open + 1
     let new_stmt = true
@@ -515,20 +599,11 @@ priv fn find_last_top_stmt(src: str, tokens: [Token], pair: [u64], open: u64, cl
             i += 1
             continue
         }
-        if new_stmt || tok.newlines_before > 0 {
-            if new_stmt {
-                last_stmt = i
-                new_stmt = false
-            } else {
-                let prev = prev_code(tokens, i)
-                if prev != NO_PAIR
-                    && !(tokens[prev].kind is .Eq | .Plus | .Minus | .Star | .Slash | .AmpAmp | .PipePipe | .QuestionQuestion | .Comma | .Colon | .Dot) {
-                    if !(tok.kind is .AmpAmp | .PipePipe | .QuestionQuestion | .Dot)
-                        && !(tok.kind is .Ident && (tok.text(src) == "else" || tok.text(src) == "catch")) {
-                        last_stmt = i
-                    }
-                }
-            }
+        if new_stmt {
+            last_stmt = i
+            new_stmt = false
+        } else if tok.newlines_before > 0 && stmt_starts_after_newline(src, tokens, i) {
+            last_stmt = i
         }
         if tok.kind is .LParen | .LBracket | .LBrace {
             let m = pair[i]

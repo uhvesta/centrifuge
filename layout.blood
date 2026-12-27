@@ -1,15 +1,8 @@
 /// Static type-size, enum-variant skew, and struct-padding layout analyzer for Blood.
 ///
-/// Models Blood's 64-bit value layout (from `skills/blood/references/language.md`):
-/// - Scalars: `bool`/`u8`/`i8` = 1B, `u16`/`i16`/`f16` = 2B, `u32`/`i32`/`f32` = 4B,
-///   `u64`/`i64`/`f64`/`Duration` = 8B
-/// - Zero-RC buffers: `str`, `Vec<T>`, `buf<T>`, `Bytes`, `Box<T>` = 24B (align 8; `Box<T>` = 8B)
-/// - `Map<K, V>` / `Set<T>` = 128B (5 buffers + counter, align 8)
-/// - `Shared<T>` / `Channel<T>` / `Ptr` / `MutPtr` / `fn(...)` = 8B (align 8)
-/// - `Option<T>`: niched to `size(T)` for `Box`/`str`/`Vec`/`NonZero*`, else `size(T) + align(T)`
-/// - Fixed arrays `[T; N]`: `N * align_up(size(T), align(T))`
-/// - Tuples `(A, B, ...)`: sum of aligned fields
-/// - Same-file `struct` and `enum` declarations resolved in a multi-pass table.
+/// Models Blood's 64-bit value layout (`bool`/`u8`=1B, `u16`=2B, `u32`=4B, `u64`/`Box`=8B,
+/// `str`/`Vec`/`Bytes`=24B, `Map`/`Set`=128B, `[T; N]`, `Option<T>`, `Result<T, E>`, tuples,
+/// and same-file `struct`/`enum` definitions).
 namespace centrifuge
 
 @derive(Copy, Eq, Show)
@@ -23,10 +16,10 @@ pub struct LayoutMetric {
     pub file: str
     pub kind: str
     pub name: str
+    pub detail: str
     pub line: u64
     pub current_bytes: u64
     pub optimal_bytes: u64
-    pub detail: str
 }
 
 priv struct StructFieldSpec {
@@ -37,24 +30,34 @@ priv struct StructFieldSpec {
 
 priv struct StructDecl {
     name: str
+    fields: Vec<StructFieldSpec>
     line: u64
     col: u64
     is_repr_c: bool
-    fields: Vec<StructFieldSpec>
 }
 
 priv struct EnumVariantSpec {
     name: str
+    field_ranges: Vec<(u64, u64)>
     line: u64
     col: u64
-    field_ranges: Vec<(u64, u64)>
 }
 
 priv struct EnumDecl {
     name: str
+    variants: Vec<EnumVariantSpec>
     line: u64
     col: u64
-    variants: Vec<EnumVariantSpec>
+}
+
+pub struct LayoutContext {
+    pub file: str
+    pub src: str
+    pub line_spans: Vec<(u64, u64)>
+    pub tokens: Vec<Token>
+    pub pair: Vec<u64>
+    pub cfg: Config
+    pub sup: Suppressions
 }
 
 priv fn align_up(offset: u64, align: u64) -> u64 {
@@ -69,7 +72,6 @@ priv fn align_up(offset: u64, align: u64) -> u64 {
     }
 }
 
-/// Computes aligned byte size of a sequence of `(size, align)` fields in order.
 priv fn pack_fields_size(fields: [TypeLayout]) -> TypeLayout {
     let off: u64 = 0
     let max_align: u64 = 1
@@ -83,35 +85,33 @@ priv fn pack_fields_size(fields: [TypeLayout]) -> TypeLayout {
     TypeLayout { size: align_up(off, max_align), align: max_align }
 }
 
-/// Computes optimal descending-alignment byte size and field order indices.
+priv fn cmp_layout_indices(fields: [TypeLayout], a: u64, b: u64) -> Ordering {
+    let fa = fields[a]
+    let fb = fields[b]
+    if fa.align != fb.align {
+        return if fa.align > fb.align { .Less } else { .Greater }
+    }
+    if fa.size != fb.size {
+        return if fa.size > fb.size { .Less } else { .Greater }
+    }
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
 priv fn optimal_fields_layout(fields: [TypeLayout]) -> (TypeLayout, Vec<u64>) {
-    let order: Vec<u64> = []
+    let order = Vec.with_capacity<u64>(fields.len())
     let i: u64 = 0
     while i < fields.len() {
         order.push(i)
         i += 1
     }
-    // Stable sort indices by descending alignment, then descending size.
-    order.sort_by { a, b =>
-        let fa = fields[a]
-        let fb = fields[b]
-        if fa.align > fb.align {
-            .Less
-        } else if fa.align < fb.align {
-            .Greater
-        } else if fa.size > fb.size {
-            .Less
-        } else if fa.size < fb.size {
-            .Greater
-        } else if a < b {
-            .Less
-        } else if a > b {
-            .Greater
-        } else {
-            .Equal
-        }
-    }
-    let packed: Vec<TypeLayout> = []
+    order.sort_by { a, b => cmp_layout_indices(fields, a, b) }
+    let packed = Vec.with_capacity<TypeLayout>(order.len())
     for idx in order {
         packed.push(fields[idx])
     }
@@ -127,223 +127,287 @@ priv fn span_excerpt(src: str, line_spans: [(u64, u64)], line: u64) -> str {
 }
 
 /// Runs struct-padding and enum-size/skew layout analysis on one file.
-pub fn analyze_layouts(
-    file: str,
-    src: str,
-    line_spans: [(u64, u64)],
-    tokens: [Token],
-    pair: [u64],
-    cfg: Config,
-    sup: Suppressions,
-    mut report: Report,
-) {
-    let structs = extract_structs(src, tokens, pair)
-    let enums = extract_enums(src, tokens, pair)
+pub fn analyze_layouts(ctx: LayoutContext, mut report: Report) {
+    let structs = extract_structs(ctx.src, ctx.tokens, ctx.pair)
+    let enums = extract_enums(ctx.src, ctx.tokens, ctx.pair)
+    let known = resolve_known_layouts(ctx, structs, enums)
 
-    // Seed type table and converge in 3 passes so nested same-file structs/enums resolve.
+    for s in structs {
+        check_struct_padding(ctx, known, s, mut report)
+    }
+    for e in enums {
+        check_enum_layout(ctx, known, e, mut report)
+    }
+}
+
+priv fn resolve_known_layouts(
+    ctx: LayoutContext,
+    structs: [StructDecl],
+    enums: [EnumDecl],
+) -> Map<str, TypeLayout> {
     let known = Map.new<str, TypeLayout>()
     let pass: u64 = 0
     while pass < 3 {
         for s in structs {
-            let layouts: Vec<TypeLayout> = []
-            for f in s.fields {
-                layouts.push(estimate_type_layout(src, tokens, pair, known, f.ty_lo, f.ty_hi))
-            }
-            known.insert(s.name.clone(), pack_fields_size(layouts))
+            known.insert(s.name.clone(), compute_struct_layout(ctx, known, s))
         }
         for e in enums {
-            let max_payload: u64 = 0
-            let max_align: u64 = 1
-            for v in e.variants {
-                let vl = estimate_variant_layout(src, tokens, pair, known, v)
-                if vl.size > max_payload {
-                    max_payload = vl.size
-                }
-                if vl.align > max_align {
-                    max_align = vl.align
-                }
-            }
-            let tag_size: u64 = if max_payload == 0 { 1 } else { align_up(1, max_align) }
-            let total = if max_payload == 0 {
-                1
-            } else {
-                align_up(tag_size + max_payload, max_align)
-            }
-            known.insert(e.name.clone(), TypeLayout { size: total, align: max_align })
+            known.insert(e.name.clone(), compute_enum_layout(ctx, known, e))
         }
         pass += 1
     }
+    known
+}
 
-    // 1. Check struct field padding & record layout metrics.
-    for s in structs {
-        if s.fields.len() < 3 {
-            continue
-        }
-        let layouts: Vec<TypeLayout> = []
-        for f in s.fields {
-            layouts.push(estimate_type_layout(src, tokens, pair, known, f.ty_lo, f.ty_hi))
-        }
-        let cur = pack_fields_size(layouts)
-        let (opt, order) = optimal_fields_layout(layouts)
-        let saved = if cur.size > opt.size { cur.size - opt.size } else { 0 }
+priv fn compute_struct_layout(ctx: LayoutContext, known: Map<str, TypeLayout>, s: StructDecl) -> TypeLayout {
+    let layouts: Vec<TypeLayout> = []
+    for f in s.fields {
+        layouts.push(estimate_type_layout(ctx.src, ctx.tokens, ctx.pair, known, f.ty_lo, f.ty_hi))
+    }
+    pack_fields_size(layouts)
+}
 
-        if cur.size >= 16 {
-            let detail = if saved > 0 {
-                if s.is_repr_c {
-                    "@repr(C) FFI: can save ${saved}B if all FFI headers are reordered in lockstep"
-                } else {
-                    "can save ${saved}B by reordering fields"
-                }
-            } else if s.is_repr_c {
-                "@repr(C) FFI (packed)"
-            } else {
-                "packed"
-            }
-            report.layouts.push(LayoutMetric {
-                file: file.clone()
-                kind: "struct"
-                name: s.name.clone()
-                line: s.line
-                current_bytes: cur.size
-                optimal_bytes: opt.size
-                detail
-            })
+priv fn compute_enum_layout(ctx: LayoutContext, known: Map<str, TypeLayout>, e: EnumDecl) -> TypeLayout {
+    let max_payload: u64 = 0
+    let max_align: u64 = 1
+    for v in e.variants {
+        let vl = estimate_variant_layout(ctx.src, ctx.tokens, ctx.pair, known, v)
+        if vl.size > max_payload {
+            max_payload = vl.size
         }
-
-        if (!s.is_repr_c || cfg.check_repr_c_padding) && saved >= cfg.min_padding_savings {
-            if cfg.is_enabled(.StructFieldPadding) && !sup.allows(.StructFieldPadding, s.line) {
-                let names_buf = std.bytes.Bytes.new()
-                let k: u64 = 0
-                let shown = if order.len() < 8 { order.len() } else { 8 }
-                while k < shown {
-                    if k > 0 {
-                        names_buf.push_str(", ")
-                    }
-                    names_buf.push_str(s.fields[order[k]].name)
-                    k += 1
-                }
-                if order.len() > shown {
-                    names_buf.push_str(", ...")
-                }
-                let order_str = (try names_buf.to_str()).ok() ?? ""
-                let excerpt = span_excerpt(src, line_spans, s.line)
-                let msg = if s.is_repr_c {
-                    "@repr(C) FFI struct `${s.name}` is ~${cur.size}B but packs to ~${opt.size}B (wastes ${saved}B in alignment padding)"
-                } else {
-                    "struct `${s.name}` is ~${cur.size}B but packs to ~${opt.size}B (wastes ${saved}B in alignment padding)"
-                }
-                let hint = if s.is_repr_c {
-                    "FFI ABI warning: only reorder fields ($order_str) if you control every C/FFI caller and update their headers in lockstep (saves ~${saved}B)"
-                } else {
-                    "order fields by descending alignment (e.g. $order_str) to save ~${saved}B per value"
-                }
-                report.findings.push(Finding {
-                    rule: .StructFieldPadding
-                    severity: cfg.effective_severity(.StructFieldPadding)
-                    file: file.clone()
-                    line: s.line
-                    col: s.col
-                    span_len: 6
-                    function: ""
-                    message: msg
-                    hint
-                    excerpt
-                })
-            }
+        if vl.align > max_align {
+            max_align = vl.align
         }
     }
+    if max_payload == 0 {
+        return TypeLayout { size: 1, align: 1 }
+    }
+    let tag_size = align_up(1, max_align)
+    TypeLayout { size: align_up(tag_size + max_payload, max_align), align: max_align }
+}
 
-    // 2. Check enum variant size skew & `.None` variant rule.
-    for e in enums {
-        let max_v_size: u64 = 0
-        let max_v_name = ""
-        let max_v_line = e.line
-        let max_v_col = e.col
-        let second_size: u64 = 0
-        let variant_sizes: Vec<u64> = []
-
-        for v in e.variants {
-            if v.name == "None" {
-                if cfg.is_enabled(.NoneEnumVariant) && !sup.allows(.NoneEnumVariant, v.line) {
-                    let excerpt = span_excerpt(src, line_spans, v.line)
-                    report.findings.push(Finding {
-                        rule: .NoneEnumVariant
-                        severity: cfg.effective_severity(.NoneEnumVariant)
-                        file: file.clone()
-                        line: v.line
-                        col: v.col
-                        span_len: 4
-                        function: ""
-                        message: "enum `${e.name}` declares a `.None` variant (collides with `Option.None` in leading-dot syntax)"
-                        hint: "use `Option<${e.name}>` or a domain-specific name like `Absent`, `Empty`, or `Unset` (Blood style guide)"
-                        excerpt
-                    })
-                }
-            }
-
-            let vl = estimate_variant_layout(src, tokens, pair, known, v)
-            variant_sizes.push(vl.size)
-            if vl.size > max_v_size {
-                second_size = max_v_size
-                max_v_size = vl.size
-                max_v_name = v.name.clone()
-                max_v_line = v.line
-                max_v_col = v.col
-            } else if vl.size > second_size {
-                second_size = vl.size
-            }
+priv fn format_field_order(fields: [StructFieldSpec], order: [u64]) -> str {
+    let buf = std.bytes.Bytes.new()
+    let shown = if order.len() < 8 { order.len() } else { 8 }
+    let k: u64 = 0
+    while k < shown {
+        if k > 0 {
+            buf.push_str(", ")
         }
+        buf.push_str(fields[order[k]].name)
+        k += 1
+    }
+    if order.len() > shown {
+        buf.push_str(", ...")
+    }
+    (try buf.to_str()).ok() ?? ""
+}
 
-        if variant_sizes.len() < 2 {
-            continue
-        }
-
-        // Compute lower-median variant size for fair skew comparison (handles 2-variant enums accurately).
-        variant_sizes.sort()
-        let median = variant_sizes[(variant_sizes.len() - 1) / 2]
-        let enum_layout = known.lookup(e.name) ?? TypeLayout { size: max_v_size + 8, align: 8 }
-        let boxed_size = if second_size > 8 { second_size + 8 } else { 16 }
-
-        if enum_layout.size >= 32 {
-            let detail = if max_v_size >= cfg.max_enum_variant_bytes
-                && max_v_size >= (if median < 8 { 8 } else { median }) * cfg.enum_skew_ratio {
-                "largest variant `.${max_v_name}` is ~${max_v_size}B (median ~${median}B); `Box<...>` shrinks enum to ~${boxed_size}B"
-            } else {
-                "largest variant `.${max_v_name}` is ~${max_v_size}B (median ~${median}B)"
-            }
-            report.layouts.push(LayoutMetric {
-                file: file.clone()
-                kind: "enum"
-                name: e.name.clone()
-                line: e.line
-                current_bytes: enum_layout.size
-                optimal_bytes: if boxed_size < enum_layout.size { boxed_size } else { enum_layout.size }
-                detail
-            })
-        }
-
-        let baseline = if median < 8 { 8 } else { median }
-        if max_v_size >= cfg.max_enum_variant_bytes && max_v_size >= baseline * cfg.enum_skew_ratio {
-            if cfg.is_enabled(.LargeEnumVariant)
-                && !sup.allows(.LargeEnumVariant, max_v_line)
-                && !sup.allows(.LargeEnumVariant, e.line) {
-                let excerpt = span_excerpt(src, line_spans, max_v_line)
-                report.findings.push(Finding {
-                    rule: .LargeEnumVariant
-                    severity: cfg.effective_severity(.LargeEnumVariant)
-                    file: file.clone()
-                    line: max_v_line
-                    col: max_v_col
-                    span_len: max_v_name.len()
-                    function: ""
-                    message: "enum `${e.name}` is ~${enum_layout.size}B because variant `.${max_v_name}` is ~${max_v_size}B (median variant: ~${median}B)"
-                    hint: "wrap heavy fields of `.${max_v_name}` in `Box<T>` (8B) to shrink every `${e.name}` value to ~${boxed_size}B"
-                    excerpt
-                })
-            }
-        }
+priv fn struct_layout_detail(is_repr_c: bool, saved: u64) -> str {
+    if saved == 0 {
+        return if is_repr_c { "@repr(C) FFI (packed)" } else { "packed" }
+    }
+    if is_repr_c {
+        "@repr(C) FFI: can save ${saved}B if all FFI headers are reordered in lockstep"
+    } else {
+        "can save ${saved}B by reordering fields"
     }
 }
+
+priv fn check_struct_padding(
+    ctx: LayoutContext,
+    known: Map<str, TypeLayout>,
+    s: StructDecl,
+    mut report: Report,
+) {
+    if s.fields.len() < 3 {
+        return
+    }
+    let layouts: Vec<TypeLayout> = []
+    for f in s.fields {
+        layouts.push(estimate_type_layout(ctx.src, ctx.tokens, ctx.pair, known, f.ty_lo, f.ty_hi))
+    }
+    let cur = pack_fields_size(layouts)
+    let (opt, order) = optimal_fields_layout(layouts)
+    let saved = if cur.size > opt.size { cur.size - opt.size } else { 0 }
+
+    if cur.size >= 16 {
+        report.layouts.push(LayoutMetric {
+            file: ctx.file.clone()
+            kind: "struct"
+            name: s.name.clone()
+            detail: struct_layout_detail(s.is_repr_c, saved)
+            line: s.line
+            current_bytes: cur.size
+            optimal_bytes: opt.size
+        })
+    }
+
+    if (s.is_repr_c && !ctx.cfg.check_repr_c_padding) || saved < ctx.cfg.min_padding_savings {
+        return
+    }
+    if !ctx.cfg.is_enabled(.StructFieldPadding) || ctx.sup.allows(.StructFieldPadding, s.line) {
+        return
+    }
+    let order_str = format_field_order(s.fields, order)
+    let prefix = if s.is_repr_c { "@repr(C) FFI struct" } else { "struct" }
+    let message = "$prefix `${s.name}` is ~${cur.size}B but packs to ~${opt.size}B (wastes ${saved}B in alignment padding)"
+    let hint = if s.is_repr_c {
+        "FFI ABI warning: only reorder fields ($order_str) if you control every C/FFI caller and update their headers in lockstep (saves ~${saved}B)"
+    } else {
+        "order fields by descending alignment (e.g. $order_str) to save ~${saved}B per value"
+    }
+    report.findings.push(Finding {
+        rule: .StructFieldPadding
+        severity: ctx.cfg.effective_severity(.StructFieldPadding)
+        file: ctx.file.clone()
+        line: s.line
+        col: s.col
+        span_len: 6
+        function: ""
+        message
+        hint
+        excerpt: span_excerpt(ctx.src, ctx.line_spans, s.line)
+    })
+}
+
+priv fn check_none_variant(ctx: LayoutContext, enum_name: str, v: EnumVariantSpec, mut report: Report) {
+    if v.name != "None" || !ctx.cfg.is_enabled(.NoneEnumVariant) || ctx.sup.allows(.NoneEnumVariant, v.line) {
+        return
+    }
+    report.findings.push(Finding {
+        rule: .NoneEnumVariant
+        severity: ctx.cfg.effective_severity(.NoneEnumVariant)
+        file: ctx.file.clone()
+        line: v.line
+        col: v.col
+        span_len: 4
+        function: ""
+        message: "enum `$enum_name` declares a `.None` variant (collides with `Option.None` in leading-dot syntax)"
+        hint: "use `Option<$enum_name>` or a domain-specific name like `Absent`, `Empty`, or `Unset` (Blood style guide)"
+        excerpt: span_excerpt(ctx.src, ctx.line_spans, v.line)
+    })
+}
+
+priv struct EnumStats {
+    max_name: str
+    max_size: u64
+    max_line: u64
+    max_col: u64
+    second_size: u64
+    median: u64
+    count: u64
+}
+
+priv fn collect_enum_stats(
+    ctx: LayoutContext,
+    known: Map<str, TypeLayout>,
+    e: EnumDecl,
+    mut report: Report,
+) -> EnumStats {
+    let max_size: u64 = 0
+    let max_name = ""
+    let max_line = e.line
+    let max_col = e.col
+    let second_size: u64 = 0
+    let sizes: Vec<u64> = []
+
+    for v in e.variants {
+        check_none_variant(ctx, e.name, v, mut report)
+        let vl = estimate_variant_layout(ctx.src, ctx.tokens, ctx.pair, known, v)
+        sizes.push(vl.size)
+        if vl.size > max_size {
+            second_size = max_size
+            max_size = vl.size
+            max_name = v.name.clone()
+            max_line = v.line
+            max_col = v.col
+        } else if vl.size > second_size {
+            second_size = vl.size
+        }
+    }
+
+    let count = sizes.len()
+    let median: u64 = 0
+    if count > 0 {
+        sizes.sort()
+        median = sizes[(count - 1) / 2]
+    }
+    EnumStats {
+        max_name
+        max_size
+        max_line
+        max_col
+        second_size
+        median
+        count
+    }
+}
+
+priv fn record_enum_layout_metric(
+    ctx: LayoutContext,
+    e: EnumDecl,
+    st: EnumStats,
+    enum_size: u64,
+    boxed_size: u64,
+    skewed: bool,
+    mut report: Report,
+) {
+    if enum_size < 32 {
+        return
+    }
+    let base_detail = "largest variant `.${st.max_name}` is ~${st.max_size}B (median ~${st.median}B)"
+    let detail = if skewed { "$base_detail; `Box<...>` shrinks enum to ~${boxed_size}B" } else { base_detail }
+    report.layouts.push(LayoutMetric {
+        file: ctx.file.clone()
+        kind: "enum"
+        name: e.name.clone()
+        detail
+        line: e.line
+        current_bytes: enum_size
+        optimal_bytes: if boxed_size < enum_size { boxed_size } else { enum_size }
+    })
+}
+
+priv fn check_enum_layout(
+    ctx: LayoutContext,
+    known: Map<str, TypeLayout>,
+    e: EnumDecl,
+    mut report: Report,
+) {
+    let st = collect_enum_stats(ctx, known, e, mut report)
+    if st.count < 2 {
+        return
+    }
+    let enum_layout = known.lookup(e.name) ?? TypeLayout { size: st.max_size + 8, align: 8 }
+    let boxed_size = if st.second_size > 8 { st.second_size + 8 } else { 16 }
+    let baseline = if st.median < 8 { 8 } else { st.median }
+    let skewed = st.max_size >= ctx.cfg.max_enum_variant_bytes && st.max_size >= baseline * ctx.cfg.enum_skew_ratio
+
+    record_enum_layout_metric(ctx, e, st, enum_layout.size, boxed_size, skewed, mut report)
+    if !skewed || !ctx.cfg.is_enabled(.LargeEnumVariant) {
+        return
+    }
+    if ctx.sup.allows(.LargeEnumVariant, st.max_line) || ctx.sup.allows(.LargeEnumVariant, e.line) {
+        return
+    }
+    report.findings.push(Finding {
+        rule: .LargeEnumVariant
+        severity: ctx.cfg.effective_severity(.LargeEnumVariant)
+        file: ctx.file.clone()
+        line: st.max_line
+        col: st.max_col
+        span_len: st.max_name.len()
+        function: ""
+        message: "enum `${e.name}` is ~${enum_layout.size}B because variant `.${st.max_name}` is ~${st.max_size}B (median variant: ~${st.median}B)"
+        hint: "wrap heavy fields of `.${st.max_name}` in `Box<T>` (8B) to shrink every `${e.name}` value to ~${boxed_size}B"
+        excerpt: span_excerpt(ctx.src, ctx.line_spans, st.max_line)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Type-size estimation
+// ---------------------------------------------------------------------------
 
 priv fn estimate_variant_layout(
     src: str,
@@ -362,6 +426,141 @@ priv fn estimate_variant_layout(
     pack_fields_size(layouts)
 }
 
+priv fn estimate_builtin_layout(leaf: str) -> Option<TypeLayout> {
+    match leaf {
+        "bool" | "u8" | "i8" => .Some(TypeLayout { size: 1, align: 1 })
+        "u16" | "i16" | "f16" => .Some(TypeLayout { size: 2, align: 2 })
+        "u32" | "i32" | "f32" => .Some(TypeLayout { size: 4, align: 4 })
+        "u64" | "i64" | "f64" | "Duration" | "Instant" | "NonZeroU64" | "Ptr" | "MutPtr" | "CFn" | "Shared" | "Channel" | "Atomic" | "Box" => .Some(TypeLayout {
+            size: 8
+            align: 8
+        })
+        "u128" | "i128" => .Some(TypeLayout { size: 16, align: 16 })
+        "str" | "Vec" | "buf" | "Bytes" | "OsPath" => .Some(TypeLayout { size: 24, align: 8 })
+        "Map" | "Set" | "OrderedMap" | "SecureMap" => .Some(TypeLayout { size: 128, align: 8 })
+        _ => .None
+    }
+}
+
+priv fn estimate_tuple_layout(
+    src: str,
+    tokens: [Token],
+    pair: [u64],
+    known: Map<str, TypeLayout>,
+    open: u64,
+    close: u64,
+) -> TypeLayout {
+    if next_code(tokens, open) == close {
+        return TypeLayout { size: 0, align: 1 }
+    }
+    let parts = split_top_type_commas(tokens, pair, open + 1, close)
+    let layouts: Vec<TypeLayout> = []
+    for (plo, phi) in parts {
+        layouts.push(estimate_type_layout(src, tokens, pair, known, plo, phi))
+    }
+    pack_fields_size(layouts)
+}
+
+priv fn estimate_bracket_layout(
+    src: str,
+    tokens: [Token],
+    pair: [u64],
+    known: Map<str, TypeLayout>,
+    open: u64,
+    close: u64,
+) -> TypeLayout {
+    let semi = find_top_semi(tokens, pair, open + 1, close)
+    if semi == NO_PAIR {
+        return TypeLayout { size: 16, align: 8 }
+    }
+    let elem = estimate_type_layout(src, tokens, pair, known, open + 1, semi)
+    let len_tok = next_code(tokens, semi)
+    let count: u64 = if len_tok != NO_PAIR && len_tok < close && tokens[len_tok].kind is .Number {
+        parse_array_len(tokens[len_tok].text(src))
+    } else {
+        4
+    }
+    TypeLayout { size: elem.size * count, align: elem.align }
+}
+
+priv fn is_niched_option_inner(name: str) -> bool {
+    name == "Box" || name == "NonZeroU64" || name == "NonMaxU32" || name == "Ptr" || name == "MutPtr"
+}
+
+priv fn estimate_option_layout(
+    src: str,
+    tokens: [Token],
+    pair: [u64],
+    known: Map<str, TypeLayout>,
+    j: u64,
+    hi: u64,
+) -> TypeLayout {
+    if j >= hi || !(tokens[j].kind is .Lt) {
+        return TypeLayout { size: 16, align: 8 }
+    }
+    let gt = find_matching_gt(tokens, pair, j, hi)
+    if gt == NO_PAIR {
+        return TypeLayout { size: 16, align: 8 }
+    }
+    let inner = estimate_type_layout(src, tokens, pair, known, j + 1, gt)
+    let inner_tok = next_code(tokens, j)
+    let inner_name = if inner_tok != NO_PAIR && tokens[inner_tok].kind is .Ident {
+        tokens[inner_tok].text(src).to_owned()
+    } else {
+        ""
+    }
+    if is_niched_option_inner(inner_name) {
+        return inner
+    }
+    let tag_a = if inner.align == 0 { 1 } else { inner.align }
+    TypeLayout { size: align_up(inner.size + 1, tag_a), align: tag_a }
+}
+
+priv fn estimate_result_layout(
+    src: str,
+    tokens: [Token],
+    pair: [u64],
+    known: Map<str, TypeLayout>,
+    j: u64,
+    hi: u64,
+) -> TypeLayout {
+    if j >= hi || !(tokens[j].kind is .Lt) {
+        return TypeLayout { size: 32, align: 8 }
+    }
+    let gt = find_matching_gt(tokens, pair, j, hi)
+    if gt == NO_PAIR {
+        return TypeLayout { size: 32, align: 8 }
+    }
+    let parts = split_top_type_commas(tokens, pair, j + 1, gt)
+    let max_s: u64 = 0
+    let max_a: u64 = 1
+    for (plo, phi) in parts {
+        let pl = estimate_type_layout(src, tokens, pair, known, plo, phi)
+        if pl.size > max_s {
+            max_s = pl.size
+        }
+        if pl.align > max_a {
+            max_a = pl.align
+        }
+    }
+    TypeLayout { size: align_up(max_s + 1, max_a), align: max_a }
+}
+
+priv fn read_type_leaf(src: str, tokens: [Token], start: u64, hi: u64) -> (str, u64) {
+    let leaf = ""
+    let j = start
+    while j < hi && tokens[j].kind is .Ident {
+        leaf = tokens[j].text(src).to_owned()
+        if j + 1 < hi && tokens[j + 1].kind is .Dot {
+            j += 2
+            continue
+        }
+        j += 1
+        break
+    }
+    (leaf, j)
+}
+
 /// Estimates `(size, align)` in bytes for a type token span `tokens[lo..hi)`.
 priv fn estimate_type_layout(
     src: str,
@@ -378,43 +577,12 @@ priv fn estimate_type_layout(
     if i >= hi {
         return TypeLayout { size: 8, align: 8 }
     }
-
-    // Tuple `(A, B, ...)`.
-    if tokens[i].kind is .LParen {
-        let close = pair[i]
-        if close != NO_PAIR && close < hi {
-            if next_code(tokens, i) == close {
-                return TypeLayout { size: 0, align: 1 }
-            }
-            let parts = split_top_type_commas(tokens, pair, i + 1, close)
-            let layouts: Vec<TypeLayout> = []
-            for (plo, phi) in parts {
-                layouts.push(estimate_type_layout(src, tokens, pair, known, plo, phi))
-            }
-            return pack_fields_size(layouts)
-        }
+    if tokens[i].kind is .LParen && pair[i] != NO_PAIR && pair[i] < hi {
+        return estimate_tuple_layout(src, tokens, pair, known, i, pair[i])
     }
-
-    // Slice `[T]` (16B) vs fixed-size array `[T; N]` (`N * size(T)`).
-    if tokens[i].kind is .LBracket {
-        let close = pair[i]
-        if close != NO_PAIR && close < hi {
-            let semi = find_top_semi(tokens, pair, i + 1, close)
-            if semi != NO_PAIR {
-                let elem = estimate_type_layout(src, tokens, pair, known, i + 1, semi)
-                let len_tok = next_code(tokens, semi)
-                let count: u64 = if len_tok != NO_PAIR && len_tok < close && tokens[len_tok].kind is .Number {
-                    parse_array_len(tokens[len_tok].text(src))
-                } else {
-                    4
-                }
-                return TypeLayout { size: elem.size * count, align: elem.align }
-            }
-            return TypeLayout { size: 16, align: 8 }
-        }
+    if tokens[i].kind is .LBracket && pair[i] != NO_PAIR && pair[i] < hi {
+        return estimate_bracket_layout(src, tokens, pair, known, i, pair[i])
     }
-
-    // Skip leading `view` / `dyn` / `mut` / `move` qualifiers.
     if tokens[i].kind is .Ident {
         let w = tokens[i].text(src)
         if w == "view" {
@@ -424,108 +592,17 @@ priv fn estimate_type_layout(
             return TypeLayout { size: 8, align: 8 }
         }
     }
-
-    // Collect qualified type head (e.g. `std.bytes.Bytes` -> leaf `Bytes`).
-    let leaf = ""
-    let j = i
-    while j < hi {
-        if tokens[j].kind is .Ident {
-            leaf = tokens[j].text(src).to_owned()
-            if j + 1 < hi && tokens[j + 1].kind is .Dot {
-                j += 2
-                continue
-            }
-            j += 1
-            break
-        }
-        break
-    }
-
-    if leaf == "bool" || leaf == "u8" || leaf == "i8" {
-        return TypeLayout { size: 1, align: 1 }
-    }
-    if leaf == "u16" || leaf == "i16" || leaf == "f16" {
-        return TypeLayout { size: 2, align: 2 }
-    }
-    if leaf == "u32" || leaf == "i32" || leaf == "f32" {
-        return TypeLayout { size: 4, align: 4 }
-    }
-    if leaf == "u64"
-        || leaf == "i64"
-        || leaf == "f64"
-        || leaf == "Duration"
-        || leaf == "Instant"
-        || leaf == "NonZeroU64"
-        || leaf == "Ptr"
-        || leaf == "MutPtr"
-        || leaf == "CFn"
-        || leaf == "Shared"
-        || leaf == "Channel"
-        || leaf == "Atomic"
-        || leaf == "Box" {
-        return TypeLayout { size: 8, align: 8 }
-    }
-    if leaf == "u128" || leaf == "i128" {
-        return TypeLayout { size: 16, align: 16 }
-    }
-    if leaf == "str" || leaf == "Vec" || leaf == "buf" || leaf == "Bytes" || leaf == "OsPath" {
-        return TypeLayout { size: 24, align: 8 }
-    }
-    if leaf == "Map" || leaf == "Set" || leaf == "OrderedMap" || leaf == "SecureMap" {
-        return TypeLayout { size: 128, align: 8 }
-    }
-    if leaf == "Option" {
-        if j < hi && tokens[j].kind is .Lt {
-            let gt = find_matching_gt(tokens, pair, j, hi)
-            if gt != NO_PAIR {
-                let inner = estimate_type_layout(src, tokens, pair, known, j + 1, gt)
-                // Niched pointers/buffers/NonZero stay the same size; others add tag + align.
-                let inner_tok = next_code(tokens, j)
-                let inner_name = if inner_tok != NO_PAIR && tokens[inner_tok].kind is .Ident {
-                    tokens[inner_tok].text(src).to_owned()
-                } else {
-                    ""
-                }
-                if inner_name == "Box"
-                    || inner_name == "NonZeroU64"
-                    || inner_name == "NonMaxU32"
-                    || inner_name == "Ptr"
-                    || inner_name == "MutPtr" {
-                    return inner
-                }
-                let tag_a = if inner.align == 0 { 1 } else { inner.align }
-                return TypeLayout { size: align_up(inner.size + 1, tag_a), align: tag_a }
-            }
-        }
-        return TypeLayout { size: 16, align: 8 }
-    }
-    if leaf == "Result" {
-        if j < hi && tokens[j].kind is .Lt {
-            let gt = find_matching_gt(tokens, pair, j, hi)
-            if gt != NO_PAIR {
-                let parts = split_top_type_commas(tokens, pair, j + 1, gt)
-                let max_s: u64 = 0
-                let max_a: u64 = 1
-                for (plo, phi) in parts {
-                    let pl = estimate_type_layout(src, tokens, pair, known, plo, phi)
-                    if pl.size > max_s {
-                        max_s = pl.size
-                    }
-                    if pl.align > max_a {
-                        max_a = pl.align
-                    }
-                }
-                return TypeLayout { size: align_up(max_s + 1, max_a), align: max_a }
-            }
-        }
-        return TypeLayout { size: 32, align: 8 }
-    }
-
-    if known.lookup(leaf) is .Some(tl) {
+    let (leaf, after_leaf) = read_type_leaf(src, tokens, i, hi)
+    if estimate_builtin_layout(leaf) is .Some(tl) {
         return tl
     }
-    // Unknown user/external type: conservative pointer/word-sized estimate (8B) so we never false-positive.
-    TypeLayout { size: 8, align: 8 }
+    if leaf == "Option" {
+        return estimate_option_layout(src, tokens, pair, known, after_leaf, hi)
+    }
+    if leaf == "Result" {
+        return estimate_result_layout(src, tokens, pair, known, after_leaf, hi)
+    }
+    known.lookup(leaf) ?? TypeLayout { size: 8, align: 8 }
 }
 
 priv fn parse_array_len(text: view str) -> u64 {
@@ -586,6 +663,14 @@ priv fn find_matching_gt(tokens: [Token], pair: [u64], open_lt: u64, hi: u64) ->
     NO_PAIR
 }
 
+priv fn step_angle_depth(k: TokKind, mut angle: u64) {
+    if k is .Lt {
+        angle += 1
+    } else if k is .Gt && angle > 0 {
+        angle -= 1
+    }
+}
+
 priv fn split_top_type_commas(tokens: [Token], pair: [u64], lo: u64, hi: u64) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let start = lo
@@ -593,22 +678,17 @@ priv fn split_top_type_commas(tokens: [Token], pair: [u64], lo: u64, hi: u64) ->
     let i = lo
     while i < hi {
         let k = tokens[i].kind
-        if k is .LParen | .LBracket | .LBrace {
-            let m = pair[i]
-            if m != NO_PAIR && m < hi {
-                i = m + 1
-                continue
-            }
+        if (k is .LParen | .LBracket | .LBrace) && pair[i] != NO_PAIR && pair[i] < hi {
+            i = pair[i] + 1
+            continue
         }
-        if k is .Lt {
-            angle += 1
-        } else if k is .Gt && angle > 0 {
-            angle -= 1
-        } else if k is .Comma && angle == 0 {
+        if k is .Comma && angle == 0 {
             if i > start {
                 out.push((start, i))
             }
             start = i + 1
+        } else {
+            step_angle_depth(k, mut angle)
         }
         i += 1
     }
@@ -642,46 +722,85 @@ priv fn has_repr_c(src: str, tokens: [Token], kw_idx: u64) -> bool {
     false
 }
 
+priv fn scan_decl_name_and_brace(src: str, tokens: [Token], kw_idx: u64) -> Option<(str, u64)> {
+    let n = tokens.len()
+    let name_tok = next_code(tokens, kw_idx)
+    if name_tok == NO_PAIR || !(tokens[name_tok].kind is .Ident) {
+        return .None
+    }
+    let name = tokens[name_tok].text(src).to_owned()
+    let cur = name_tok + 1
+    while cur < n && !(tokens[cur].kind is .LBrace | .Semi | .RBrace) {
+        if tokens[cur].kind is .Dot && cur + 1 < n && tokens[cur + 1].kind is .Ident {
+            name = "$name.${tokens[cur + 1].text(src)}"
+            cur += 2
+            continue
+        }
+        cur += 1
+    }
+    if cur < n && tokens[cur].kind is .LBrace {
+        .Some((name, cur))
+    } else {
+        .None
+    }
+}
+
+priv fn skip_attr_at(tokens: [Token], pair: [u64], start: u64, hi: u64) -> u64 {
+    let i = start + 1
+    while i < hi && (tokens[i].kind is .Ident | .Dot) {
+        i += 1
+    }
+    if i < hi && tokens[i].kind is .LParen {
+        let m = pair[i]
+        if m != NO_PAIR && m < hi {
+            return m + 1
+        }
+    }
+    i
+}
+
 priv fn extract_structs(src: str, tokens: [Token], pair: [u64]) -> Vec<StructDecl> {
     let out: Vec<StructDecl> = []
     let n = tokens.len()
     let i: u64 = 0
     while i < n {
-        if tokens[i].kind is .Ident && tokens[i].text(src) == "struct" {
-            let name_tok = next_code(tokens, i)
-            if name_tok == NO_PAIR || !(tokens[name_tok].kind is .Ident) {
-                i += 1
-                continue
-            }
-            let name = tokens[name_tok].text(src).to_owned()
-            let cur = name_tok + 1
-            while cur < n && !(tokens[cur].kind is .LBrace | .Semi | .RBrace) {
-                if tokens[cur].kind is .Dot && cur + 1 < n && tokens[cur + 1].kind is .Ident {
-                    name = "${name}.${tokens[cur + 1].text(src)}"
-                    cur += 2
-                    continue
-                }
-                cur += 1
-            }
-            if cur < n && tokens[cur].kind is .LBrace {
-                let close = pair[cur]
-                if close != NO_PAIR {
-                    let fields = parse_struct_fields(src, tokens, pair, cur + 1, close)
-                    out.push(StructDecl {
-                        name
-                        line: tokens[i].line
-                        col: tokens[i].col
-                        is_repr_c: has_repr_c(src, tokens, i)
-                        fields
-                    })
-                    i = close + 1
-                    continue
-                }
-            }
+        if !(tokens[i].kind is .Ident) || tokens[i].text(src) != "struct" {
+            i += 1
+            continue
         }
-        i += 1
+        let .Some((name, brace)) = scan_decl_name_and_brace(src, tokens, i) else {
+            i += 1
+            continue
+        }
+        let close = pair[brace]
+        if close == NO_PAIR {
+            i += 1
+            continue
+        }
+        let fields = parse_struct_fields(src, tokens, pair, brace + 1, close)
+        out.push(StructDecl {
+            name
+            fields
+            line: tokens[i].line
+            col: tokens[i].col
+            is_repr_c: has_repr_c(src, tokens, i)
+        })
+        i = close + 1
     }
     out
+}
+
+priv fn advance_past_field_default(tokens: [Token], pair: [u64], ty_hi: u64, hi: u64) -> u64 {
+    if ty_hi >= hi {
+        return hi
+    }
+    if tokens[ty_hi].kind is .Comma {
+        return ty_hi + 1
+    }
+    if tokens[ty_hi].kind is .Eq {
+        return skip_to_next_field(tokens, pair, ty_hi + 1, hi)
+    }
+    ty_hi
 }
 
 priv fn parse_struct_fields(src: str, tokens: [Token], pair: [u64], lo: u64, hi: u64) -> Vec<StructFieldSpec> {
@@ -692,49 +811,44 @@ priv fn parse_struct_fields(src: str, tokens: [Token], pair: [u64], lo: u64, hi:
             i += 1
             continue
         }
-        // Skip field attributes `@std.Json(...)`.
         if tokens[i].kind is .At {
-            i += 1
-            while i < hi && (tokens[i].kind is .Ident | .Dot) {
-                i += 1
-            }
-            if i < hi && tokens[i].kind is .LParen {
-                let m = pair[i]
-                if m != NO_PAIR && m < hi {
-                    i = m + 1
-                }
-            }
+            i = skip_attr_at(tokens, pair, i, hi)
             continue
         }
-        if tokens[i].kind is .Ident {
-            let w = tokens[i].text(src)
-            if w == "pub" || w == "priv" {
-                i += 1
-                continue
-            }
-            let colon = next_code(tokens, i)
-            if colon != NO_PAIR && colon < hi && tokens[colon].kind is .Colon {
-                let ty_lo = colon + 1
-                let ty_hi = find_field_type_end(tokens, pair, ty_lo, hi)
-                out.push(StructFieldSpec {
-                    name: w.to_owned()
-                    ty_lo
-                    ty_hi
-                })
-                // Advance past optional `,` or `= default_expr` without skipping the next line's field.
-                if ty_hi < hi && tokens[ty_hi].kind is .Comma {
-                    i = ty_hi + 1
-                } else if ty_hi < hi && tokens[ty_hi].kind is .Eq {
-                    i = skip_to_next_field(tokens, pair, ty_hi + 1, hi)
-                } else {
-                    i = ty_hi
-                }
-                continue
-            }
+        if !(tokens[i].kind is .Ident) {
+            i += 1
+            continue
         }
-        i += 1
+        let w = tokens[i].text(src)
+        if w == "pub" || w == "priv" {
+            i += 1
+            continue
+        }
+        let colon = next_code(tokens, i)
+        if colon == NO_PAIR || colon >= hi || !(tokens[colon].kind is .Colon) {
+            i += 1
+            continue
+        }
+        let ty_lo = colon + 1
+        let ty_hi = find_field_type_end(tokens, pair, ty_lo, hi)
+        out.push(StructFieldSpec {
+            name: w.to_owned()
+            ty_lo
+            ty_hi
+        })
+        i = advance_past_field_default(tokens, pair, ty_hi, hi)
     }
     out
+}
+
+priv fn field_type_terminates(tok: Token, angle: u64, i: u64, lo: u64) -> bool {
+    if tok.is_comment() {
+        return true
+    }
+    if angle != 0 {
+        return false
+    }
+    (tok.kind is .Eq | .Comma) || (i > lo && tok.newlines_before > 0)
 }
 
 priv fn find_field_type_end(tokens: [Token], pair: [u64], lo: u64, hi: u64) -> u64 {
@@ -742,24 +856,15 @@ priv fn find_field_type_end(tokens: [Token], pair: [u64], lo: u64, hi: u64) -> u
     let angle: u64 = 0
     while i < hi {
         let tok = tokens[i]
-        if tok.is_comment() {
+        if field_type_terminates(tok, angle, i, lo) {
             return i
         }
         let k = tok.kind
-        if k is .LParen | .LBracket | .LBrace {
-            let m = pair[i]
-            if m != NO_PAIR && m < hi {
-                i = m + 1
-                continue
-            }
+        if (k is .LParen | .LBracket | .LBrace) && pair[i] != NO_PAIR && pair[i] < hi {
+            i = pair[i] + 1
+            continue
         }
-        if k is .Lt {
-            angle += 1
-        } else if k is .Gt && angle > 0 {
-            angle -= 1
-        } else if angle == 0 && (k is .Eq | .Comma || (i > lo && tok.newlines_before > 0)) {
-            return i
-        }
+        step_angle_depth(k, mut angle)
         i += 1
     }
     hi
@@ -792,40 +897,57 @@ priv fn extract_enums(src: str, tokens: [Token], pair: [u64]) -> Vec<EnumDecl> {
     let n = tokens.len()
     let i: u64 = 0
     while i < n {
-        if tokens[i].kind is .Ident && tokens[i].text(src) == "enum" {
-            let name_tok = next_code(tokens, i)
-            if name_tok == NO_PAIR || !(tokens[name_tok].kind is .Ident) {
-                i += 1
-                continue
-            }
-            let name = tokens[name_tok].text(src).to_owned()
-            let cur = name_tok + 1
-            while cur < n && !(tokens[cur].kind is .LBrace | .Semi | .RBrace) {
-                if tokens[cur].kind is .Dot && cur + 1 < n && tokens[cur + 1].kind is .Ident {
-                    name = "${name}.${tokens[cur + 1].text(src)}"
-                    cur += 2
-                    continue
-                }
-                cur += 1
-            }
-            if cur < n && tokens[cur].kind is .LBrace {
-                let close = pair[cur]
-                if close != NO_PAIR {
-                    let variants = parse_enum_variants(src, tokens, pair, cur + 1, close)
-                    out.push(EnumDecl {
-                        name
-                        line: tokens[i].line
-                        col: tokens[i].col
-                        variants
-                    })
-                    i = close + 1
-                    continue
-                }
-            }
+        if !(tokens[i].kind is .Ident) || tokens[i].text(src) != "enum" {
+            i += 1
+            continue
         }
-        i += 1
+        let .Some((name, brace)) = scan_decl_name_and_brace(src, tokens, i) else {
+            i += 1
+            continue
+        }
+        let close = pair[brace]
+        if close == NO_PAIR {
+            i += 1
+            continue
+        }
+        let variants = parse_enum_variants(src, tokens, pair, brace + 1, close)
+        out.push(EnumDecl {
+            name
+            variants
+            line: tokens[i].line
+            col: tokens[i].col
+        })
+        i = close + 1
     }
     out
+}
+
+priv fn parse_variant_payload(
+    src: str,
+    tokens: [Token],
+    pair: [u64],
+    nxt: u64,
+    hi: u64,
+) -> (Vec<(u64, u64)>, u64) {
+    let ranges: Vec<(u64, u64)> = []
+    if nxt == NO_PAIR || nxt >= hi || tokens[nxt].newlines_before > 0 {
+        return (ranges, 0)
+    }
+    let m = pair[nxt]
+    if tokens[nxt].kind is .LParen && m != NO_PAIR && m < hi {
+        return (split_top_type_commas(tokens, pair, nxt + 1, m), m + 1)
+    }
+    if tokens[nxt].kind is .LBrace && m != NO_PAIR && m < hi {
+        let fields = parse_struct_fields(src, tokens, pair, nxt + 1, m)
+        for f in fields {
+            ranges.push((f.ty_lo, f.ty_hi))
+        }
+        return (ranges, m + 1)
+    }
+    if tokens[nxt].kind is .Eq {
+        return (ranges, skip_to_next_field(tokens, pair, nxt + 1, hi))
+    }
+    (ranges, 0)
 }
 
 priv fn parse_enum_variants(src: str, tokens: [Token], pair: [u64], lo: u64, hi: u64) -> Vec<EnumVariantSpec> {
@@ -837,55 +959,24 @@ priv fn parse_enum_variants(src: str, tokens: [Token], pair: [u64], lo: u64, hi:
             continue
         }
         if tokens[i].kind is .At {
+            i = skip_attr_at(tokens, pair, i, hi)
+            continue
+        }
+        if !(tokens[i].kind is .Ident) {
             i += 1
-            while i < hi && (tokens[i].kind is .Ident | .Dot) {
-                i += 1
-            }
-            if i < hi && tokens[i].kind is .LParen {
-                let m = pair[i]
-                if m != NO_PAIR && m < hi {
-                    i = m + 1
-                }
-            }
             continue
         }
-        if tokens[i].kind is .Ident {
-            let vname = tokens[i].text(src).to_owned()
-            let vline = tokens[i].line
-            let vcol = tokens[i].col
-            let ranges: Vec<(u64, u64)> = []
-            let nxt = next_code(tokens, i)
-            let next_i = i + 1
-            if nxt != NO_PAIR && nxt < hi && tokens[nxt].newlines_before == 0 {
-                if tokens[nxt].kind is .LParen {
-                    let m = pair[nxt]
-                    if m != NO_PAIR && m < hi {
-                        ranges = split_top_type_commas(tokens, pair, nxt + 1, m)
-                        next_i = m + 1
-                    }
-                } else if tokens[nxt].kind is .LBrace {
-                    let m = pair[nxt]
-                    if m != NO_PAIR && m < hi {
-                        let fields = parse_struct_fields(src, tokens, pair, nxt + 1, m)
-                        for f in fields {
-                            ranges.push((f.ty_lo, f.ty_hi))
-                        }
-                        next_i = m + 1
-                    }
-                } else if tokens[nxt].kind is .Eq {
-                    next_i = skip_to_next_field(tokens, pair, nxt + 1, hi)
-                }
-            }
-            out.push(EnumVariantSpec {
-                name: vname
-                line: vline
-                col: vcol
-                field_ranges: ranges
-            })
-            i = next_i
-            continue
-        }
-        i += 1
+        let vname = tokens[i].text(src).to_owned()
+        let vline = tokens[i].line
+        let vcol = tokens[i].col
+        let (ranges, after) = parse_variant_payload(src, tokens, pair, next_code(tokens, i), hi)
+        out.push(EnumVariantSpec {
+            name: vname
+            field_ranges: ranges
+            line: vline
+            col: vcol
+        })
+        i = if after > 0 { after } else { i + 1 }
     }
     out
 }
