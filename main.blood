@@ -10,6 +10,7 @@ priv struct CliOpts {
     list_rules: bool = false
     fix: bool = false
     dry_run: bool = false
+    check_ffi_padding: bool = false
     pedantic: bool = false
     strict: bool = false
     no_tests: bool = false
@@ -34,6 +35,7 @@ priv fn help_text() -> str {
         .concat("  --dry-run             Preview `--fix` edits without modifying files\n")
         .concat("  --summary             Show top complexity hotspots and layout size tables\n")
         .concat("  --layout              Show estimated enum & struct sizes and packing savings\n")
+        .concat("  --check-ffi-padding   Also flag `@repr(C)` FFI structs with alignment padding waste\n")
         .concat("  --json                Emit machine-readable JSON diagnostics and metrics\n")
         .concat("  --list-rules          List all built-in lint rules, defaults, and autofix support\n")
         .concat("  --pedantic            Enable pedantic rules (magic_number, missing_pub_doc, unexplained_todo)\n")
@@ -71,6 +73,8 @@ priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
             opts.fix = true
         } else if a == "--dry-run" {
             opts.dry_run = true
+        } else if a == "--check-ffi-padding" {
+            opts.check_ffi_padding = true
         } else if a == "--pedantic" {
             opts.pedantic = true
         } else if a == "--strict" {
@@ -161,6 +165,9 @@ priv fn load_config(opts: CliOpts) -> Result<Config, str> needs { std.sys.Fs } {
     }
     if opts.pedantic {
         cfg.pedantic = true
+    }
+    if opts.check_ffi_padding {
+        cfg.check_repr_c_padding = true
     }
     if opts.no_tests {
         cfg.ignore_tests = true

@@ -188,6 +188,17 @@ pub fn analyze_layouts(
         let saved = if cur.size > opt.size { cur.size - opt.size } else { 0 }
 
         if cur.size >= 16 {
+            let detail = if saved > 0 {
+                if s.is_repr_c {
+                    "@repr(C) FFI: can save ${saved}B if all FFI headers are reordered in lockstep"
+                } else {
+                    "can save ${saved}B by reordering fields"
+                }
+            } else if s.is_repr_c {
+                "@repr(C) FFI (packed)"
+            } else {
+                "packed"
+            }
             report.layouts.push(LayoutMetric {
                 file: file.clone()
                 kind: "struct"
@@ -195,11 +206,11 @@ pub fn analyze_layouts(
                 line: s.line
                 current_bytes: cur.size
                 optimal_bytes: opt.size
-                detail: if saved > 0 { "can save ${saved}B by reordering fields" } else { "packed" }
+                detail
             })
         }
 
-        if !s.is_repr_c && saved >= cfg.min_padding_savings {
+        if (!s.is_repr_c || cfg.check_repr_c_padding) && saved >= cfg.min_padding_savings {
             if cfg.is_enabled(.StructFieldPadding) && !sup.allows(.StructFieldPadding, s.line) {
                 let names_buf = std.bytes.Bytes.new()
                 let k: u64 = 0
@@ -216,6 +227,16 @@ pub fn analyze_layouts(
                 }
                 let order_str = (try names_buf.to_str()).ok() ?? ""
                 let excerpt = span_excerpt(src, line_spans, s.line)
+                let msg = if s.is_repr_c {
+                    "@repr(C) FFI struct `${s.name}` is ~${cur.size}B but packs to ~${opt.size}B (wastes ${saved}B in alignment padding)"
+                } else {
+                    "struct `${s.name}` is ~${cur.size}B but packs to ~${opt.size}B (wastes ${saved}B in alignment padding)"
+                }
+                let hint = if s.is_repr_c {
+                    "FFI ABI warning: only reorder fields ($order_str) if you control every C/FFI caller and update their headers in lockstep (saves ~${saved}B)"
+                } else {
+                    "order fields by descending alignment (e.g. $order_str) to save ~${saved}B per value"
+                }
                 report.findings.push(Finding {
                     rule: .StructFieldPadding
                     severity: cfg.effective_severity(.StructFieldPadding)
@@ -224,8 +245,8 @@ pub fn analyze_layouts(
                     col: s.col
                     span_len: 6
                     function: ""
-                    message: "struct `${s.name}` is ~${cur.size}B but packs to ~${opt.size}B (wastes ${saved}B in alignment padding)"
-                    hint: "order fields by descending alignment (e.g. $order_str) to save ~${saved}B per value"
+                    message: msg
+                    hint
                     excerpt
                 })
             }

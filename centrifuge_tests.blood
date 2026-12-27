@@ -69,10 +69,22 @@ test "struct_field_padding detects wasted alignment bytes and optimal order" {
     assert r.layouts[0].current_bytes == 40
     assert r.layouts[0].optimal_bytes == 24
 
-    // `@repr(C)` structs have fixed FFI layout and must not be flagged.
+    // `@repr(C)` structs are skipped by default, and flagged with an FFI ABI warning when opted in.
     let repr_c = "@repr(C)\npub struct FfiStruct {\n    pub a: u8\n    pub b: u64\n    pub c: u8\n    pub d: u64\n}\n"
     let r_c = lint_str(repr_c, Config.default())
     assert !has_rule(r_c, .StructFieldPadding)
+
+    let ffi_cfg = match Config.from_toml("check_repr_c_padding = true\n") {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            Config.default()
+        }
+    }
+    let r_ffi = lint_str(repr_c, ffi_cfg)
+    assert has_rule(r_ffi, .StructFieldPadding)
+    assert r_ffi.findings[0].message.contains("@repr(C) FFI struct")
+    assert r_ffi.findings[0].hint.contains("FFI ABI warning")
 }
 
 test "horizontal density and semicolon chains are caught" {

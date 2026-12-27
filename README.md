@@ -198,7 +198,7 @@ Largest enums & structs (estimated 64-bit Blood layout):
 centrifuge: scanned 1 file(s), 0 function(s) — 0 warning(s), 0 advice(s)
 ```
 
-*(Note: `@repr(C)` structs are automatically skipped because FFI field order is fixed.)*
+*(Note: `@repr(C)` FFI structs are skipped by default; pass `--check-ffi-padding` or set `check_repr_c_padding = true` in `centrifuge.toml` to flag them with an explicit FFI ABI safety warning so you can decide whether it is safe to reorder both sides in lockstep.)*
 
 ### 4. Mechanical autofix (`centrifuge --fix` / `--fix --dry-run`)
 
@@ -265,6 +265,7 @@ Options:
   --dry-run             Preview `--fix` edits without modifying files
   --summary             Show top complexity hotspots and layout size tables
   --layout              Show estimated enum & struct sizes and packing savings
+  --check-ffi-padding   Also flag `@repr(C)` FFI structs with alignment padding waste
   --json                Emit machine-readable JSON diagnostics and metrics
   --list-rules          List all built-in lint rules, defaults, and autofix support
   --pedantic            Enable pedantic rules (magic_number, missing_pub_doc, unexplained_todo)
@@ -303,6 +304,7 @@ min_guard_lines = 6
 max_enum_variant_bytes = 64
 enum_skew_ratio = 3
 min_padding_savings = 8
+check_repr_c_padding = false
 
 [rules]
 pedantic = false
@@ -328,6 +330,7 @@ deny = []
   "max_enum_variant_bytes": 64,
   "enum_skew_ratio": 3,
   "min_padding_savings": 8,
+  "check_repr_c_padding": false,
   "pedantic": false,
   "ignore_tests": false,
   "allow": [],

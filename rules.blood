@@ -396,6 +396,7 @@ pub struct Config {
     pub max_enum_variant_bytes: u64 = 64
     pub enum_skew_ratio: u64 = 3
     pub min_padding_savings: u64 = 8
+    pub check_repr_c_padding: bool = false
     pub pedantic: bool = false
     pub ignore_tests: bool = false
     pub allowed_mask: u64 = 0
@@ -552,6 +553,11 @@ priv fn apply_toml_scalar(mut cfg: Config, key: view str, val: view str) -> bool
         cfg.ignore_tests = b
         return true
     }
+    if key == "check_repr_c_padding" {
+        let .Some(b) = parse_toml_bool(val) else { return false }
+        cfg.check_repr_c_padding = b
+        return true
+    }
     let .Some(n) = (try std.num.parse_u64(val)).ok() else { return false }
     if key == "max_cyclomatic" {
         cfg.max_cyclomatic = n
@@ -625,6 +631,9 @@ pub fn Config.from_json(text: str) -> Config fails { std.json.Bad } {
     }
     if (try c.field("min_padding_savings")).ok() is .Some(v) {
         cfg.min_padding_savings = v.as_u64()?
+    }
+    if (try c.field("check_repr_c_padding")).ok() is .Some(v) {
+        cfg.check_repr_c_padding = v.as_bool()?
     }
     if (try c.field("pedantic")).ok() is .Some(v) {
         cfg.pedantic = v.as_bool()?
