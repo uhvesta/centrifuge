@@ -34,7 +34,7 @@ runs:
       run: |
         set -euo pipefail
         mkdir -p "$HOME/.cache/centrifuge-bin"
-        (cd "${{ github.action_path }}" && blood build --dev -o "$HOME/.cache/centrifuge-bin/centrifuge")
+        (cd "${{ github.action_path }}" && blood build --release -o "$HOME/.cache/centrifuge-bin/centrifuge")
 
     - name: Run centrifuge
       shell: bash

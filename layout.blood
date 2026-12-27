@@ -118,11 +118,19 @@ priv fn optimal_fields_layout(fields: [TypeLayout]) -> (TypeLayout, Vec<u64>) {
     (pack_fields_size(packed), order)
 }
 
+priv fn span_excerpt(src: str, line_spans: [(u64, u64)], line: u64) -> str {
+    if line == 0 || line > line_spans.len() {
+        return ""
+    }
+    let (lo, hi) = line_spans[line - 1]
+    src[lo..hi].clone()
+}
+
 /// Runs struct-padding and enum-size/skew layout analysis on one file.
 pub fn analyze_layouts(
     file: str,
     src: str,
-    lines: [str],
+    line_spans: [(u64, u64)],
     tokens: [Token],
     pair: [u64],
     cfg: Config,
@@ -207,7 +215,7 @@ pub fn analyze_layouts(
                     names_buf.push_str(", ...")
                 }
                 let order_str = (try names_buf.to_str()).ok() ?? ""
-                let excerpt = if s.line > 0 && s.line <= lines.len() { lines[s.line - 1].clone() } else { "" }
+                let excerpt = span_excerpt(src, line_spans, s.line)
                 report.findings.push(Finding {
                     rule: .StructFieldPadding
                     severity: cfg.effective_severity(.StructFieldPadding)
@@ -236,7 +244,7 @@ pub fn analyze_layouts(
         for v in e.variants {
             if v.name == "None" {
                 if cfg.is_enabled(.NoneEnumVariant) && !sup.allows(.NoneEnumVariant, v.line) {
-                    let excerpt = if v.line > 0 && v.line <= lines.len() { lines[v.line - 1].clone() } else { "" }
+                    let excerpt = span_excerpt(src, line_spans, v.line)
                     report.findings.push(Finding {
                         rule: .NoneEnumVariant
                         severity: cfg.effective_severity(.NoneEnumVariant)
@@ -298,11 +306,7 @@ pub fn analyze_layouts(
             if cfg.is_enabled(.LargeEnumVariant)
                 && !sup.allows(.LargeEnumVariant, max_v_line)
                 && !sup.allows(.LargeEnumVariant, e.line) {
-                let excerpt = if max_v_line > 0 && max_v_line <= lines.len() {
-                    lines[max_v_line - 1].clone()
-                } else {
-                    ""
-                }
+                let excerpt = span_excerpt(src, line_spans, max_v_line)
                 report.findings.push(Finding {
                     rule: .LargeEnumVariant
                     severity: cfg.effective_severity(.LargeEnumVariant)

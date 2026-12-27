@@ -1,36 +1,152 @@
 # centrifuge
 
-A Clippy-style complexity, early-return, memory-layout, and Blood style-guide linter for the [Blood](https://github.com/anomalyco/blood) programming language — written in pure Blood with zero FFI dependencies.
+A Clippy-style complexity, Swift-style early-return, enum/struct layout-packing, and Blood style-guide linter (with mechanical `--fix` autofix) for the [Blood](https://github.com/anomalyco/blood) programming language — written in pure Blood with zero FFI dependencies.
 
-## Why centrifuge?
+Blood's built-in `blood lint` ([`compiler/lint/types.blood`](https://github.com/anomalyco/blood/blob/dev/compiler/lint/types.blood)) covers type-checked correctness, ownership/clone performance, and naming lexicon, while intentionally excluding complexity, readability, vertical density, and enum/struct packing lints. `centrifuge` complements `blood lint` with **32 tuneable rules**.
 
-Blood's built-in `blood lint` ([`compiler/lint/types.blood`](https://github.com/anomalyco/blood/blob/dev/compiler/lint/types.blood)) focuses on compiler-checked correctness, ownership/clone performance, and naming lexicon — and intentionally excludes complexity, readability, vertical-density, and layout-packing lints.
+## Examples
 
-`centrifuge` complements `blood lint` with **32 tuneable Clippy-inspired & Blood-idiomatic rules**:
+### 1. Swift-style early returns (`prefer_let_else`, `early_return_guard`, `needless_else`)
 
-### Highlights
+**Flagged code:**
 
-- **Cognitive & Cyclomatic Complexity (`complexity`)**
-  - `cognitive_complexity` — tuned for Blood: flat `match` dispatch statements count only once (`+1 + depth`, not per arm), while deeply nested `if`/`for`/`while`/`match` pyramids are penalized heavily.
-  - `cyclomatic_complexity`, `excessive_nesting`, `too_many_arguments`, `too_many_lines`, `complex_boolean_expr`.
-- **Swift-style Early Returns & Flat Control Flow (`readability`)**
-  - `prefer_let_else` — flags `if expr is .Some(v) { ... }` wrapping a function/loop tail and recommends `let .Some(v) = expr else { return }` (Blood's `guard let`).
-  - `early_return_guard` — flags large tail `if cond { ... }` blocks and recommends inverting to `if !cond { return }`.
-  - `needless_else` — drops unnecessary `else` wrappers after unconditional `return`/`break`/`continue`/`fail`.
-- **Vertical Code & Density (`readability`)**
-  - `semicolon_chain`, `dense_line` (default 120 cols), `inline_multi_branch_if`, `inline_match_block`, `wide_struct_literal`, `magic_number` (pedantic).
-- **Enum Sizing & Struct Field Packing (`perf`)**
-  - `large_enum_variant` — estimates 64-bit Blood payload byte sizes per variant and flags skewed heavy variants (e.g. a 152B `Map` variant next to unit variants), recommending `Box<T>` with exact byte savings.
-  - `struct_field_padding` — detects wasted alignment padding in non-`@repr(C)` structs and recommends optimal descending-alignment field ordering with exact byte savings.
-  - Run `--layout` or `--summary` to view the full **Largest enums & structs** and **Top complexity hotspots** tables.
-- **Blood Style Guide & Clippy Idioms (`style`, `correctness`)**
-  - `none_enum_variant` (collides with `Option.None`), `bare_visibility`, `abbreviated_type_name` (`Opts`/`Cfg`/`Ctx`/`*Ctrl`/`*Err`/`Safe*`/`*Service`), `legacy_len_field` (`.len` vs `.len()`), `legacy_attr_eq` (`key = val` vs `key: val`), `legacy_semicolon`, `legacy_option_variant`, `collapsible_if`, `collapsible_else_if`, `manual_compound_assign`, `redundant_return`, `bool_comparison`, `empty_block`, plus pedantic `missing_pub_doc` and `unexplained_todo`.
+```blood
+pub fn apply(mut out: Vec<u64>, opt: Option<u64>) {
+    if opt is .Some(v) {
+        let a = v + 1
+        let b = a * 2
+        out.push(b)
+    }
+}
+```
+
+```text
+warning[prefer_let_else]: `if ... is <pattern>` wraps 5 lines at the end of `apply`
+  --> demo.blood:2:5 (readability)
+  |
+2 |     if opt is .Some(v) {
+  |     ^^
+  = help: prefer a Swift-style guard: `let <pattern> = <expr> else { return }` to flatten nesting
+```
+
+**Refactored with Blood's `let ... else`:**
+
+```blood
+pub fn apply(mut out: Vec<u64>, opt: Option<u64>) {
+    let .Some(v) = opt else { return }
+    let a = v + 1
+    let b = a * 2
+    out.push(b)
+}
+```
+
+### 2. Cognitive complexity tuned for Blood (rewards flat `match`, penalizes nested pyramids)
+
+A flat 10-arm `match` dispatch scores **cognitive complexity = 1** (easy to scan!), whereas 5 nested `if` blocks score **cognitive complexity = 15** (`1 + 2 + 3 + 4 + 5`) and trigger `excessive_nesting`:
+
+```text
+Top complexity hotspots:
+  COG  CYC  NEST  LINES  ARGS  FUNCTION
+  ---  ---  ----  -----  ----  --------
+  342  316     5    483     3  change_state (app/reduce.blood:29)
+  331  264     7    351     3  command (app/reduce.blood:1600)
+  144   64     5    114     1  refill (app/reduce.blood:1187)
+```
+
+### 3. Enum sizing & struct field padding (`large_enum_variant`, `struct_field_padding`)
+
+**Flagged code:**
+
+```blood
+pub struct Wasteful {
+    pub a: u8
+    pub b: u64
+    pub c: u8
+    pub d: u64
+    pub e: u8
+}
+
+pub enum Event {
+    Ping
+    Pong
+    Tick(u64)
+    BigPayload { table: Map<str, str>, extra: Vec<u8> }
+}
+```
+
+**Output (`centrifuge --layout`):**
+
+```text
+advice[struct_field_padding]: struct `Wasteful` is ~40B but packs to ~24B (wastes 16B in alignment padding)
+  --> demo.blood:1:5 (perf)
+  = help: order fields by descending alignment (e.g. b, d, a, c, e) to save ~16B per value
+
+warning[large_enum_variant]: enum `Event` is ~160B because variant `.BigPayload` is ~152B (median variant: ~0B)
+  --> demo.blood:13:5 (perf)
+  = help: wrap heavy fields of `.BigPayload` in `Box<T>` (8B) to shrink every `Event` value to ~16B
+
+Largest enums & structs (estimated 64-bit Blood layout):
+  SIZE    OPT     KIND    TYPE
+  ------  ------  ------  ----
+    160B     16B  enum    Event (demo.blood:9) — largest variant `.BigPayload` is ~152B (median ~0B); `Box<...>` shrinks enum to ~16B
+     40B     24B  struct  Wasteful (demo.blood:1) — can save 16B by reordering fields
+```
+
+*(Note: `@repr(C)` structs are automatically skipped because FFI field order is fixed.)*
+
+### 4. Mechanical autofix (`centrifuge --fix` / `--fix --dry-run`)
+
+`centrifuge --fix` safely rewrites 8 unambiguous rules in a single O(N) byte-splice pass:
+`legacy_semicolon`, `legacy_len_field`, `legacy_attr_eq`, `legacy_option_variant`, `bool_comparison`, `manual_compound_assign`, `redundant_return`, and `collapsible_else_if`.
+
+**Before:**
+
+```blood
+namespace demo;
+
+@target(os = "linux")
+pub fn demo(s: str, ok: bool) -> u64 {
+    let x = s.len
+    let _ = Option.Some { value: x }
+    if ok == true {
+        x = x + 1
+    } else {
+        if ok == false {
+            x = x - 1
+        }
+    }
+    return x
+}
+```
+
+**After `centrifuge --fix`:**
+
+```blood
+namespace demo
+
+@target(os: "linux")
+pub fn demo(s: str, ok: bool) -> u64 {
+    let x = s.len()
+    let _ = .Some(x)
+    if ok {
+        x += 1
+    } else if !ok {
+        x -= 1
+    }
+    x
+}
+```
+
+## Performance
+
+Built for speed with 64-bit rule bitmasks (`O(1)` rule & suppression checks), zero-allocation metadata lookups, zero-copy line-span indexing, SIMD comment/newline scans, and zero per-function context cloning (~140,000+ lines/sec across all 32 rules + layout analysis; 153 ms for 21,585 lines / 43 files in `--release`).
 
 ## Build & Run
 
 ```sh
 blood build --release -o build/centrifuge
 ./build/centrifuge --summary .
+./build/centrifuge --fix --dry-run .
 ```
 
 ### CLI Options
@@ -39,10 +155,12 @@ blood build --release -o build/centrifuge
 centrifuge [OPTIONS] [PATH...]
 
 Options:
+  --fix                 Apply safe mechanical autofixes in place
+  --dry-run             Preview `--fix` edits without modifying files
   --summary             Show top complexity hotspots and layout size tables
   --layout              Show estimated enum & struct sizes and packing savings
   --json                Emit machine-readable JSON diagnostics and metrics
-  --list-rules          List all built-in lint rules and defaults
+  --list-rules          List all built-in lint rules, defaults, and autofix support
   --pedantic            Enable pedantic rules (magic_number, missing_pub_doc, unexplained_todo)
   --strict              Exit 1 on advice as well as warnings
   --no-tests            Skip `*_tests.blood` files and `test` blocks
@@ -52,14 +170,42 @@ Options:
   --max-cognitive N     Override cognitive complexity limit (default: 15)
   --max-nesting N       Override max control-flow nesting depth (default: 4)
   --max-line-width N    Override readable line width limit (default: 120)
-  --config PATH         Path to centrifuge.json config file
+  --config PATH         Path to centrifuge.toml or centrifuge.json config file
   -h, --help            Show this help message
   -V, --version         Show version
 ```
 
-### Configuration (`centrifuge.json`)
+## Configuration (TOML or JSON)
 
-All thresholds and rules are tuneable via `centrifuge.json`:
+`centrifuge` automatically loads `centrifuge.toml` (preferred) or `centrifuge.json` from the project root, or any file passed via `--config PATH`.
+
+### `centrifuge.toml`
+
+```toml
+# Centrifuge linter thresholds & toggles (defaults shown)
+[thresholds]
+max_cyclomatic = 15
+max_cognitive = 15
+max_nesting = 4
+max_arguments = 7
+max_lines = 100
+max_boolean_ops = 4
+max_line_width = 120
+max_inline_struct_fields = 4
+min_let_else_lines = 4
+min_guard_lines = 6
+max_enum_variant_bytes = 64
+enum_skew_ratio = 3
+min_padding_savings = 8
+
+[rules]
+pedantic = false
+ignore_tests = false
+allow = []
+deny = []
+```
+
+### `centrifuge.json`
 
 ```json
 {

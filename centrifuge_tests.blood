@@ -104,10 +104,24 @@ test "Clippy-style idioms catch collapsible_if, bool_comparison, manual_compound
     assert has_rule(r, .EmptyBlock)
 }
 
-test "inline suppressions and centrifuge.json config work" {
+test "inline suppressions, centrifuge.toml, and centrifuge.json configs work" {
     let src = "// centrifuge: allow(bool_comparison)\npub fn ok(a: bool) -> bool {\n    a == true\n}\n"
     let r = lint_str(src, Config.default())
     assert !has_rule(r, .BoolComparison)
+
+    let toml_cfg = match Config.from_toml("# Centrifuge config\n[thresholds]\nmax_cognitive = 12\nmax_line_width = 100\npedantic = true\nallow = [\"legacy_semicolon\", \"dense_line\"]\ndeny = [\"early_return_guard\"]\n") {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            Config.default()
+        }
+    }
+    assert toml_cfg.max_cognitive == 12
+    assert toml_cfg.max_line_width == 100
+    assert toml_cfg.pedantic
+    assert !toml_cfg.is_enabled(.LegacySemicolon)
+    assert !toml_cfg.is_enabled(.DenseLine)
+    assert toml_cfg.effective_severity(.EarlyReturnGuard) is .Warning
 
     let cfg = Config.from_json("{\"max_cognitive\": 10, \"max_line_width\": 100, \"allow\": [\"legacy_semicolon\"], \"pedantic\": true}")?
     assert cfg.max_cognitive == 10
@@ -115,6 +129,26 @@ test "inline suppressions and centrifuge.json config work" {
     assert cfg.pedantic
     assert !cfg.is_enabled(.LegacySemicolon)
     assert cfg.is_enabled(.MagicNumber)
+}
+
+test "autofix mechanically rewrites all 8 safe fixable rules cleanly" {
+    let src = "namespace demo;\n\n@target(os = \"linux\")\npub fn demo(s: str, ok: bool) -> u64 {\n    let x = s.len\n    let _ = Option.Some { value: x }\n    if ok == true {\n        x = x + 1\n    } else {\n        if ok == false {\n            x = x - 1\n        }\n    }\n    return x\n}\n"
+    let fx = fix_source("demo.blood", src, Config.default())
+    assert fx.applied >= 7
+    assert fx.text.contains("namespace demo\n")
+    assert fx.text.contains("@target(os: \"linux\")")
+    assert fx.text.contains("let x = s.len()")
+    assert fx.text.contains(".Some(x)")
+    assert fx.text.contains("if ok {")
+    assert fx.text.contains("x += 1")
+    assert fx.text.contains("} else if !ok {")
+    assert fx.text.contains("x -= 1")
+    assert !fx.text.contains("return x")
+
+    // Re-running autofix on already-fixed output is a 0-edit no-op.
+    let fx2 = fix_source("demo.blood", fx.text, Config.default())
+    assert fx2.applied == 0
+    assert fx2.text == fx.text
 }
 
 test "human, layout, rules table, and JSON renderers produce valid output" {

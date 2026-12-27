@@ -85,18 +85,22 @@ pub fn Token.is_comment(tok: Token) -> bool {
     tok.kind is .LineComment | .DocComment
 }
 
+@inline
 priv fn is_ident_start(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128
 }
 
+@inline
 priv fn is_ident_cont(b: u8) -> bool {
     is_ident_start(b) || (b >= '0' && b <= '9')
 }
 
+@inline
 priv fn is_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
 
+@inline
 priv fn is_hex_digit(b: u8) -> bool {
     is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
@@ -278,7 +282,7 @@ priv fn advance_pos(bytes: [u8], lo: u64, hi: u64, mut line: u64, mut col: u64) 
 pub fn tokenize(src: str) -> Vec<Token> {
     let bytes: [u8] = src
     let n = bytes.len()
-    let out: Vec<Token> = []
+    let out = Vec.with_capacity<Token>(n / 4 + 16)
     let i: u64 = 0
     let line: u64 = 1
     let col: u64 = 1
@@ -289,9 +293,7 @@ pub fn tokenize(src: str) -> Vec<Token> {
 
     if i + 1 < n && bytes[i] == '#' && bytes[i + 1] == '!' {
         let lo = i
-        while i < n && bytes[i] != '\n' {
-            i += 1
-        }
+        i = std.bytes.find_byte2(bytes, i + 2, n, '\n', '\r')
         out.push(Token {
             kind: .Shebang
             lo
@@ -336,10 +338,7 @@ pub fn tokenize(src: str) -> Vec<Token> {
 
         if b == '/' && i + 1 < n && bytes[i + 1] == '/' {
             kind = if i + 2 < n && bytes[i + 2] == '/' { .DocComment } else { .LineComment }
-            hi = i + 2
-            while hi < n && bytes[hi] != '\n' && bytes[hi] != '\r' {
-                hi += 1
-            }
+            hi = std.bytes.find_byte2(bytes, i + 2, n, '\n', '\r')
         } else if b == '"' {
             if i + 2 < n && bytes[i + 1] == '"' && bytes[i + 2] == '"' {
                 kind = .MultiString

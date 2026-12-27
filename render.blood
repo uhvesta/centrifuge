@@ -17,13 +17,14 @@ pub fn render_human(report: Report, opts: RenderOptions) -> str {
     let advices: u64 = 0
 
     for f in report.findings {
-        let spec = rule_spec(f.rule)
+        let code = rule_code(f.rule)
+        let cat = rule_category(f.rule).label()
         match f.severity {
             .Warning => warnings += 1
             .Advice => advices += 1
         }
-        out.push_str("${f.severity.label()}[${spec.code}]: ${f.message}\n")
-        out.push_str("  --> ${f.file}:${f.line}:${f.col} (${spec.category.label()})\n")
+        out.push_str("${f.severity.label()}[$code]: ${f.message}\n")
+        out.push_str("  --> ${f.file}:${f.line}:${f.col} ($cat)\n")
         if f.excerpt != "" {
             let line_str = "${f.line}"
             let pad = spaces(line_str.len())
@@ -118,14 +119,15 @@ priv fn render_hotspot_table(metrics: [FnMetric], mut out: std.bytes.Bytes) {
 /// Renders the full catalog of all rules (`centrifuge --list-rules`).
 pub fn render_rules_table() -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("RULE                      CATEGORY     DEFAULT   MODE      DESCRIPTION\n")
-    out.push_str("------------------------  -----------  --------  --------  -----------\n")
+    out.push_str("RULE                      CATEGORY     DEFAULT   MODE      FIX  DESCRIPTION\n")
+    out.push_str("------------------------  -----------  --------  --------  ---  -----------\n")
     for r in all_rules() {
         let c1 = pad_right(r.code, 24)
         let c2 = pad_right(r.category.label(), 11)
         let c3 = pad_right(r.severity.label(), 8)
         let c4 = pad_right(if r.pedantic { "pedantic" } else { "default" }, 8)
-        out.push_str("$c1  $c2  $c3  $c4  ${r.summary}\n")
+        let c5 = pad_right(if r.fixable { "yes" } else { "-" }, 3)
+        out.push_str("$c1  $c2  $c3  $c4  $c5  ${r.summary}\n")
     }
     (try out.to_str()).ok() ?? ""
 }
@@ -140,11 +142,10 @@ pub fn render_json(report: Report) -> str {
             out.push_byte(',')
         }
         let f = report.findings[i]
-        let spec = rule_spec(f.rule)
         out.push_str("{\"rule\":")
-        push_json_str(mut out, spec.code)
+        push_json_str(mut out, rule_code(f.rule))
         out.push_str(",\"category\":")
-        push_json_str(mut out, spec.category.label())
+        push_json_str(mut out, rule_category(f.rule).label())
         out.push_str(",\"severity\":")
         push_json_str(mut out, f.severity.label())
         out.push_str(",\"file\":")

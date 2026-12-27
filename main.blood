@@ -8,6 +8,8 @@ priv struct CliOpts {
     summary: bool = false
     layout: bool = false
     list_rules: bool = false
+    fix: bool = false
+    dry_run: bool = false
     pedantic: bool = false
     strict: bool = false
     no_tests: bool = false
@@ -24,7 +26,28 @@ priv struct CliOpts {
 }
 
 priv fn help_text() -> str {
-    "centrifuge 0.1.0 — Clippy-style complexity & readability linter for Blood\n\n".concat("Usage:\n").concat("  centrifuge [OPTIONS] [PATH...]\n\n").concat("Options:\n").concat("  --summary             Show top complexity hotspots and layout size tables\n").concat("  --layout              Show estimated enum & struct sizes and packing savings\n").concat("  --json                Emit machine-readable JSON diagnostics and metrics\n").concat("  --list-rules          List all built-in lint rules and defaults\n").concat("  --pedantic            Enable pedantic rules (magic_number, missing_pub_doc, unexplained_todo)\n").concat("  --strict              Exit 1 on advice as well as warnings\n").concat("  --no-tests            Skip `*_tests.blood` files and `test` blocks\n").concat("  --allow RULE          Disable a rule by code (repeatable)\n").concat("  --deny RULE           Promote a rule to warning (repeatable)\n").concat("  --max-cyclomatic N    Override cyclomatic complexity limit (default: 15)\n").concat("  --max-cognitive N     Override cognitive complexity limit (default: 15)\n").concat("  --max-nesting N       Override max control-flow nesting depth (default: 4)\n").concat("  --max-line-width N    Override readable line width limit (default: 120)\n").concat("  --config PATH         Path to centrifuge.json config file\n").concat("  -h, --help            Show this help message\n").concat("  -V, --version         Show version\n")
+    "centrifuge 0.1.0 — Clippy-style complexity, layout & readability linter for Blood\n\n"
+        .concat("Usage:\n")
+        .concat("  centrifuge [OPTIONS] [PATH...]\n\n")
+        .concat("Options:\n")
+        .concat("  --fix                 Apply safe mechanical autofixes in place\n")
+        .concat("  --dry-run             Preview `--fix` edits without modifying files\n")
+        .concat("  --summary             Show top complexity hotspots and layout size tables\n")
+        .concat("  --layout              Show estimated enum & struct sizes and packing savings\n")
+        .concat("  --json                Emit machine-readable JSON diagnostics and metrics\n")
+        .concat("  --list-rules          List all built-in lint rules, defaults, and autofix support\n")
+        .concat("  --pedantic            Enable pedantic rules (magic_number, missing_pub_doc, unexplained_todo)\n")
+        .concat("  --strict              Exit 1 on advice as well as warnings\n")
+        .concat("  --no-tests            Skip `*_tests.blood` files and `test` blocks\n")
+        .concat("  --allow RULE          Disable a rule by code (repeatable)\n")
+        .concat("  --deny RULE           Promote a rule to warning (repeatable)\n")
+        .concat("  --max-cyclomatic N    Override cyclomatic complexity limit (default: 15)\n")
+        .concat("  --max-cognitive N     Override cognitive complexity limit (default: 15)\n")
+        .concat("  --max-nesting N       Override max control-flow nesting depth (default: 4)\n")
+        .concat("  --max-line-width N    Override readable line width limit (default: 120)\n")
+        .concat("  --config PATH         Path to centrifuge.toml or centrifuge.json config file\n")
+        .concat("  -h, --help            Show this help message\n")
+        .concat("  -V, --version         Show version\n")
 }
 
 priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
@@ -44,6 +67,10 @@ priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
             opts.layout = true
         } else if a == "--list-rules" {
             opts.list_rules = true
+        } else if a == "--fix" {
+            opts.fix = true
+        } else if a == "--dry-run" {
+            opts.dry_run = true
         } else if a == "--pedantic" {
             opts.pedantic = true
         } else if a == "--strict" {
@@ -109,6 +136,8 @@ priv fn load_config(opts: CliOpts) -> Result<Config, str> needs { std.sys.Fs } {
     let cfg = Config.default()
     let cfg_path = if opts.config_path != "" {
         opts.config_path.clone()
+    } else if std.sys.Fs.exists("centrifuge.toml") ?? false {
+        "centrifuge.toml"
     } else if std.sys.Fs.exists("centrifuge.json") ?? false {
         "centrifuge.json"
     } else {
@@ -119,8 +148,15 @@ priv fn load_config(opts: CliOpts) -> Result<Config, str> needs { std.sys.Fs } {
             std.sys.IoError { .. } => return .Err("cannot read config file: $cfg_path")
             std.Malformed { .. } => return .Err("invalid UTF-8 in config file: $cfg_path")
         }
-        cfg = try { Config.from_json(text)? } catch {
-            std.json.Bad { .. } => return .Err("invalid JSON in config file: $cfg_path")
+        if cfg_path.ends_with(".toml") {
+            cfg = match Config.from_toml(text) {
+                .Ok(c) => c
+                .Err(msg) => return .Err("invalid TOML in $cfg_path ($msg)")
+            }
+        } else {
+            cfg = try { Config.from_json(text)? } catch {
+                std.json.Bad { .. } => return .Err("invalid JSON in config file: $cfg_path")
+            }
         }
     }
     if opts.pedantic {
@@ -145,13 +181,13 @@ priv fn load_config(opts: CliOpts) -> Result<Config, str> needs { std.sys.Fs } {
         let .Some(r) = rule_by_code(code) else {
             return .Err("unknown rule in --allow: $code (try `centrifuge --list-rules`)")
         }
-        let _ = cfg.allowed.insert(r)
+        cfg.allow_rule(r)
     }
     for code in opts.deny_codes {
         let .Some(r) = rule_by_code(code) else {
             return .Err("unknown rule in --deny: $code (try `centrifuge --list-rules`)")
         }
-        let _ = cfg.denied.insert(r)
+        cfg.deny_rule(r)
     }
     .Ok(cfg)
 }
@@ -227,6 +263,8 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
 
     let report = Report {}
     let read_errors: u64 = 0
+    let total_fixes: u64 = 0
+    let fixed_files: u64 = 0
     for path in files {
         let src = try { std.sys.Fs.read_text(path)? } catch {
             std.sys.IoError { .. } => {
@@ -240,7 +278,33 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 continue
             }
         }
+        if opts.fix {
+            let fx = fix_source(path, src, cfg)
+            if fx.applied > 0 {
+                total_fixes += fx.applied
+                fixed_files += 1
+                if opts.dry_run {
+                    let _ = (try std.sys.Stdio.write_out("would fix ${fx.applied} issue(s) in $path:\n")).ok()
+                    for e in fx.edits {
+                        let _ = (try std.sys.Stdio.write_out("  line ${e.line}: [${rule_code(e.rule)}]\n")).ok()
+                    }
+                } else {
+                    let wr = try std.sys.write_text(path, fx.text)
+                    if wr.is_err() {
+                        std.sys.Stdio.eprintln("centrifuge: cannot write $path")
+                        read_errors += 1
+                    } else {
+                        src = fx.text
+                    }
+                }
+            }
+        }
         analyze_file(path, src, cfg, mut report)
+    }
+
+    if opts.fix && !opts.json {
+        let verb = if opts.dry_run { "would apply" } else { "applied" }
+        let _ = (try std.sys.Stdio.write_out("centrifuge --fix: $verb $total_fixes fix(es) across $fixed_files file(s)\n")).ok()
     }
 
     let rendered = if opts.json {
