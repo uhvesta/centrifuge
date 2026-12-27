@@ -8,32 +8,40 @@ Blood's built-in `blood lint` ([`compiler/lint/types.blood`](https://github.com/
 
 ### 1. Swift-style early returns (`prefer_let_else`, `early_return_guard`, `needless_else`)
 
-**Flagged code:**
+**Before (`prefer_let_else` + `needless_else`):**
 
 ```blood
 pub fn apply(mut out: Vec<u64>, opt: Option<u64>) {
     if opt is .Some(v) {
-        let a = v + 1
-        let b = a * 2
-        out.push(b)
+        if v == 0 {
+            return
+        } else {
+            let a = v + 1
+            let b = a * 2
+            out.push(b)
+        }
     }
 }
 ```
 
 ```text
-warning[prefer_let_else]: `if ... is <pattern>` wraps 5 lines at the end of `apply`
+warning[prefer_let_else]: `if ... is <pattern>` wraps 9 lines at the end of `apply`
   --> demo.blood:2:5 (readability)
-  |
-2 |     if opt is .Some(v) {
-  |     ^^
   = help: prefer a Swift-style guard: `let <pattern> = <expr> else { return }` to flatten nesting
+
+advice[needless_else]: unnecessary `else` block after an unconditional early exit in `if`
+  --> demo.blood:5:11 (readability)
+  = help: drop the `else` wrapper and un-indent its body to flatten control flow
 ```
 
-**Refactored with Blood's `let ... else`:**
+**After (flat guards — zero nesting):**
 
 ```blood
 pub fn apply(mut out: Vec<u64>, opt: Option<u64>) {
     let .Some(v) = opt else { return }
+    if v == 0 {
+        return
+    }
     let a = v + 1
     let b = a * 2
     out.push(b)
@@ -153,6 +161,41 @@ Largest enums & structs (estimated 64-bit Blood layout):
   ------  ------  ------  ----
     160B     16B  enum    Event (demo.blood:9) — largest variant `.BigPayload` is ~152B (median ~0B); `Box<...>` shrinks enum to ~16B
      40B     24B  struct  Wasteful (demo.blood:1) — can save 16B by reordering fields
+```
+
+**After (`Wasteful` 40B -> 24B, `Event` 160B -> 16B — 0 warnings, 0 advice):**
+
+```blood
+pub struct Wasteful {
+    pub b: u64
+    pub d: u64
+    pub a: u8
+    pub c: u8
+    pub e: u8
+}
+
+pub struct BigPayload {
+    pub table: Map<str, str>
+    pub extra: Vec<u8>
+}
+
+pub enum Event {
+    Ping
+    Pong
+    Tick(u64)
+    BigPayload(Box<BigPayload>)
+}
+```
+
+```text
+Largest enums & structs (estimated 64-bit Blood layout):
+  SIZE    OPT     KIND    TYPE
+  ------  ------  ------  ----
+    152B    152B  struct  BigPayload (demo.blood:9) — packed
+     24B     24B  struct  Wasteful (demo.blood:1) — packed
+     16B     16B  enum    Event (demo.blood:14) — largest variant `.BigPayload` is ~8B (median ~0B)
+
+centrifuge: scanned 1 file(s), 0 function(s) — 0 warning(s), 0 advice(s)
 ```
 
 *(Note: `@repr(C)` structs are automatically skipped because FFI field order is fixed.)*
