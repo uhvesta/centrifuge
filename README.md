@@ -42,7 +42,70 @@ pub fn apply(mut out: Vec<u64>, opt: Option<u64>) {
 
 ### 2. Cognitive complexity tuned for Blood (rewards flat `match`, penalizes nested pyramids)
 
-A flat 10-arm `match` dispatch scores **cognitive complexity = 1** (easy to scan!), whereas 5 nested `if` blocks score **cognitive complexity = 15** (`1 + 2 + 3 + 4 + 5`) and trigger `excessive_nesting`:
+A flat `match` dispatch counts only **+1** total (regardless of how many arms it has), whereas nested control flow adds **+1 + nesting depth** at every level.
+
+**Clean — flat `match` dispatch (`COG = 1`, `CYC = 10`, `NEST = 1` — passes!):**
+
+```blood
+pub fn key_name(code: KeyCode) -> str {
+    match code {
+        .Up => "up"
+        .Down => "down"
+        .Left => "left"
+        .Right => "right"
+        .Enter => "enter"
+        .Escape => "escape"
+        .Tab => "tab"
+        .Backspace => "backspace"
+        .Delete => "delete"
+        .Space => "space"
+    }
+}
+```
+
+**Flagged — nested pyramid (`COG = 16`, `CYC = 7`, `NEST = 5` — warns on both `cognitive_complexity` and `excessive_nesting`):**
+
+```blood
+pub fn sync_visible(mut docs: Vec<Doc>, filter: Option<str>, ready: bool) {
+    if ready && !docs.is_empty() {            // +1 (depth 0) +1 (`&&`)
+        for doc in mut docs {                 // +2 (depth 1)
+            if doc.dirty {                    // +3 (depth 2)
+                if filter is .Some(prefix) {  // +4 (depth 3)
+                    if doc.path.starts_with(prefix) { // +5 (depth 4)
+                        flush_doc(mut doc)
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+```text
+warning[cognitive_complexity]: function `sync_visible` has cognitive complexity 16 (limit: 15)
+  --> sync.blood:1:5 (complexity)
+  = help: reduce nesting with early returns (`let .Some(x) = ... else { return }`) or extract inner loops/branches
+
+warning[excessive_nesting]: function `sync_visible` nests control flow 5 levels deep (limit: 4)
+  --> sync.blood:1:5 (complexity)
+  = help: invert conditions with guard clauses (`if !ok { return }`) or extract inner blocks into helpers
+```
+
+**Refactored — flat guards + `let ... else` (`COG = 8`, `NEST = 2` — clean and easy to scan!):**
+
+```blood
+pub fn sync_visible(mut docs: Vec<Doc>, filter: Option<str>, ready: bool) {
+    if !ready || docs.is_empty() { return }   // +1 (depth 0) +1 (`||`)
+    let .Some(prefix) = filter else { return } // +1 (`else`)
+    for doc in mut docs {                     // +1 (depth 0)
+        if !doc.dirty { continue }            // +2 (depth 1)
+        if !doc.path.starts_with(prefix) { continue } // +2 (depth 1)
+        flush_doc(mut doc)
+    }
+}
+```
+
+And `--summary` ranks your largest hotspots across the whole codebase:
 
 ```text
 Top complexity hotspots:
