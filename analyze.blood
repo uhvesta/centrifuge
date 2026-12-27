@@ -1,0 +1,1940 @@
+/// Core static analysis engine for `centrifuge`:
+/// function extraction, cyclomatic & cognitive complexity, nesting depth, vertical readability,
+/// and Clippy-style Blood idiom lints.
+namespace centrifuge
+
+priv struct FnSpan {
+    name: str
+    short_name: str
+    is_test: bool
+    is_pub: bool
+    decl_tok: u64
+    line: u64
+    col: u64
+    args: u64
+    body_open: u64
+    body_close: u64
+}
+
+priv struct LintCtx {
+    file: str
+    src: str
+    lines: Vec<str>
+    tokens: Vec<Token>
+    pair: Vec<u64>
+    cfg: Config
+    sup: Suppressions
+    is_test_file: bool
+}
+
+/// Analyzes one Blood source file and appends findings and function metrics to `report`.
+pub fn analyze_file(file: str, src: str, cfg: Config, mut report: Report) {
+    report.files_scanned += 1
+    let is_test_file = file.ends_with("_tests.blood") || file.ends_with("_test.blood")
+    if cfg.ignore_tests && is_test_file {
+        return
+    }
+    let tokens = tokenize(src)
+    let pair = compute_pairs(tokens)
+    let sup = parse_suppressions(src, tokens)
+    let lines = src.lines()
+
+    let ctx = LintCtx {
+        file: file.clone()
+        src: src.clone()
+        lines
+        tokens
+        pair
+        cfg: cfg.clone()
+        sup
+        is_test_file
+    }
+
+    // 1. File-level line, layout, style-guide & comment checks.
+    check_dense_lines(ctx, mut report)
+    check_todos(ctx, mut report)
+    check_legacy_semicolons_and_chains(ctx, mut report)
+    check_legacy_option_variants(ctx, mut report)
+    check_legacy_len_and_attrs(ctx, mut report)
+    check_style_decls(ctx, mut report)
+    check_missing_pub_docs(ctx, mut report)
+    analyze_layouts(
+        ctx.file,
+        ctx.src,
+        ctx.lines,
+        ctx.tokens,
+        ctx.pair,
+        ctx.cfg,
+        ctx.sup,
+        mut report,
+    )
+
+    // 2. Function extraction & per-function complexity/readability/idiom checks.
+    let fns = extract_functions(ctx)
+    for f in fns {
+        if ctx.cfg.ignore_tests && f.is_test {
+            continue
+        }
+        analyze_function(ctx, f, mut report)
+    }
+}
+
+priv fn line_excerpt(ctx: LintCtx, line: u64) -> str {
+    if line == 0 || line > ctx.lines.len() {
+        return ""
+    }
+    ctx.lines[line - 1].clone()
+}
+
+priv fn emit(
+    ctx: LintCtx,
+    rule: RuleId,
+    line: u64,
+    col: u64,
+    span_len: u64,
+    function: str,
+    message: str,
+    hint: str,
+    mut report: Report,
+) {
+    if !ctx.cfg.is_enabled(rule) {
+        return
+    }
+    if ctx.sup.allows(rule, line) {
+        return
+    }
+    report.findings.push(Finding {
+        rule
+        severity: ctx.cfg.effective_severity(rule)
+        file: ctx.file.clone()
+        line
+        col
+        span_len: if span_len == 0 { 1 } else { span_len }
+        function: function.clone()
+        message: message.clone()
+        hint: hint.clone()
+        excerpt: line_excerpt(ctx, line)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Function extraction
+// ---------------------------------------------------------------------------
+
+priv fn extract_functions(ctx: LintCtx) -> Vec<FnSpan> {
+    let out: Vec<FnSpan> = []
+    let n = ctx.tokens.len()
+    let i: u64 = 0
+    while i < n {
+        let tok = ctx.tokens[i]
+        if tok.kind is .Ident {
+            let w = tok.text(ctx.src)
+            if w == "fn" {
+                // Skip function-pointer types like `fn(A) -> B`.
+                let nxt = next_code(ctx.tokens, i)
+                if nxt != NO_PAIR && ctx.tokens[nxt].kind is .Ident {
+                    if parse_fn_decl(ctx, i) is .Some(span) {
+                        let next_i = span.body_close + 1
+                        out.push(span)
+                        i = next_i
+                        continue
+                    }
+                }
+            } else if w == "test" {
+                let nxt = next_code(ctx.tokens, i)
+                if nxt != NO_PAIR && ctx.tokens[nxt].kind is .String {
+                    if parse_test_decl(ctx, i, nxt) is .Some(span) {
+                        let next_i = span.body_close + 1
+                        out.push(span)
+                        i = next_i
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_fn_decl(ctx: LintCtx, fn_idx: u64) -> Option<FnSpan> {
+    let n = ctx.tokens.len()
+    let prev = prev_code(ctx.tokens, fn_idx)
+    let is_pub = prev != NO_PAIR && ctx.tokens[prev].kind is .Ident && ctx.tokens[prev].text(ctx.src) == "pub"
+
+    // Collect qualified name (`Foo.bar` or `bar`).
+    let cur = next_code(ctx.tokens, fn_idx)
+    if cur == NO_PAIR || !(ctx.tokens[cur].kind is .Ident) {
+        return .None
+    }
+    let name_buf = std.bytes.Bytes.new()
+    let short_name = ctx.tokens[cur].text(ctx.src).to_owned()
+    name_buf.push_str(short_name)
+    let i = cur + 1
+    while i < n {
+        let tk = ctx.tokens[i].kind
+        if tk is .Dot && i + 1 < n && ctx.tokens[i + 1].kind is .Ident {
+            name_buf.push_byte('.')
+            short_name = ctx.tokens[i + 1].text(ctx.src).to_owned()
+            name_buf.push_str(short_name)
+            i += 2
+        } else {
+            break
+        }
+    }
+    let full_name = (try name_buf.to_str()).ok() ?? short_name.clone()
+
+    // Skip optional generic `<...>`.
+    while i < n && ctx.tokens[i].is_comment() {
+        i += 1
+    }
+    if i < n && ctx.tokens[i].kind is .Lt {
+        let depth: u64 = 1
+        i += 1
+        while i < n && depth > 0 {
+            if ctx.tokens[i].kind is .Lt {
+                depth += 1
+            } else if ctx.tokens[i].kind is .Gt {
+                depth -= 1
+            } else if ctx.tokens[i].kind is .LBrace | .Semi {
+                return .None
+            }
+            i += 1
+        }
+    }
+
+    // Parameter list `(...)`.
+    while i < n && ctx.tokens[i].is_comment() {
+        i += 1
+    }
+    if i >= n || !(ctx.tokens[i].kind is .LParen) {
+        return .None
+    }
+    let pclose = ctx.pair[i]
+    if pclose == NO_PAIR {
+        return .None
+    }
+    let args = count_params(ctx.tokens, ctx.pair, i, pclose)
+
+    // Find body `{` (skipping `-> ReturnType`, `needs { ... }`, `fails { ... }`, `requires`, `ensures { ... }`).
+    let body_open = find_fn_body_brace(ctx, pclose + 1)
+    if body_open == NO_PAIR {
+        return .None
+    }
+    let body_close = ctx.pair[body_open]
+    if body_close == NO_PAIR {
+        return .None
+    }
+
+    .Some(FnSpan {
+        name: full_name
+        short_name
+        is_test: false
+        is_pub
+        decl_tok: fn_idx
+        line: ctx.tokens[fn_idx].line
+        col: ctx.tokens[fn_idx].col
+        args
+        body_open
+        body_close
+    })
+}
+
+priv fn parse_test_decl(ctx: LintCtx, test_idx: u64, title_idx: u64) -> Option<FnSpan> {
+    let title = ctx.tokens[title_idx].text(ctx.src).to_owned()
+    let i = next_code(ctx.tokens, title_idx)
+    if i == NO_PAIR {
+        return .None
+    }
+    let args: u64 = 0
+    if ctx.tokens[i].kind is .LParen {
+        let pclose = ctx.pair[i]
+        if pclose == NO_PAIR {
+            return .None
+        }
+        args = count_params(ctx.tokens, ctx.pair, i, pclose)
+        i = next_code(ctx.tokens, pclose)
+        if i == NO_PAIR {
+            return .None
+        }
+    }
+    if !(ctx.tokens[i].kind is .LBrace) {
+        return .None
+    }
+    let body_close = ctx.pair[i]
+    if body_close == NO_PAIR {
+        return .None
+    }
+    .Some(FnSpan {
+        name: "test $title"
+        short_name: ""
+        is_test: true
+        is_pub: false
+        decl_tok: test_idx
+        line: ctx.tokens[test_idx].line
+        col: ctx.tokens[test_idx].col
+        args
+        body_open: i
+        body_close
+    })
+}
+
+priv fn count_params(tokens: [Token], pair: [u64], open: u64, close: u64) -> u64 {
+    let first = next_code(tokens, open)
+    if first == NO_PAIR || first >= close {
+        return 0
+    }
+    let count: u64 = 0
+    let in_param = false
+    let angle: u64 = 0
+    let i = open + 1
+    while i < close {
+        let tok = tokens[i]
+        if tok.is_comment() {
+            i += 1
+            continue
+        }
+        let k = tok.kind
+        if k is .LParen | .LBracket | .LBrace {
+            in_param = true
+            let m = pair[i]
+            if m != NO_PAIR && m < close {
+                i = m + 1
+                continue
+            }
+        }
+        if k is .Lt {
+            angle += 1
+        } else if k is .Gt && angle > 0 {
+            angle -= 1
+        } else if k is .Comma && angle == 0 {
+            if in_param {
+                count += 1
+                in_param = false
+            }
+            i += 1
+            continue
+        }
+        in_param = true
+        i += 1
+    }
+    if in_param {
+        count += 1
+    }
+    count
+}
+
+priv fn find_fn_body_brace(ctx: LintCtx, start: u64) -> u64 {
+    let n = ctx.tokens.len()
+    let i = start
+    while i < n {
+        let tok = ctx.tokens[i]
+        if tok.is_comment() {
+            i += 1
+            continue
+        }
+        let k = tok.kind
+        if k is .Semi {
+            return NO_PAIR
+        }
+        if k is .LParen | .LBracket {
+            let m = ctx.pair[i]
+            if m == NO_PAIR {
+                return NO_PAIR
+            }
+            i = m + 1
+            continue
+        }
+        if k is .Ident {
+            let w = tok.text(ctx.src)
+            if w == "needs" || w == "fails" || w == "ensures" {
+                let nxt = next_code(ctx.tokens, i)
+                if nxt != NO_PAIR && ctx.tokens[nxt].kind is .LBrace {
+                    let m = ctx.pair[nxt]
+                    if m == NO_PAIR {
+                        return NO_PAIR
+                    }
+                    i = m + 1
+                    continue
+                }
+            }
+            // Trait/service signature without a body stops at the next item keyword on a new line.
+            if tok.newlines_before > 0 && (w == "fn" || w == "pub" || w == "priv" || w == "struct" || w == "enum" || w == "trait" || w == "service" || w == "layer" || w == "impl" || w == "test") {
+                return NO_PAIR
+            }
+        }
+        if k is .RBrace {
+            return NO_PAIR
+        }
+        if k is .LBrace {
+            return i
+        }
+        i += 1
+    }
+    NO_PAIR
+}
+
+// ---------------------------------------------------------------------------
+// Per-function complexity, nesting, readability, and idiom checks
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct ComplexityState {
+    cyclomatic: u64 = 1
+    cognitive: u64 = 0
+    max_nesting: u64 = 0
+}
+
+priv fn analyze_function(ctx: LintCtx, f: FnSpan, mut report: Report) {
+    let start_line = ctx.tokens[f.body_open].line
+    let end_line = ctx.tokens[f.body_close].line
+    let line_count = if end_line >= start_line { (end_line - start_line) + 1 } else { 1 }
+
+    // Inherit `// centrifuge: allow(...)` placed directly above `fn` across the function body.
+    let fn_ctx = ctx.clone()
+    if ctx.sup.line_rules.lookup(f.line) is .Some(fn_rules) {
+        let merged = ctx.sup.line_rules.clone()
+        let ln = start_line
+        while ln <= end_line {
+            let cur = merged.lookup(ln) ?? []
+            for r in fn_rules {
+                if !cur.contains(r) {
+                    cur.push(r)
+                }
+            }
+            merged.insert(ln, move cur)
+            ln += 1
+        }
+        fn_ctx.sup = Suppressions { file_rules: ctx.sup.file_rules.clone(), line_rules: merged }
+    }
+
+    let st = ComplexityState {}
+    walk_complexity(fn_ctx, f, f.body_open + 1, f.body_close, 0, mut st)
+
+    report.metrics.push(FnMetric {
+        file: ctx.file.clone()
+        name: f.name.clone()
+        line: f.line
+        lines: line_count
+        args: f.args
+        cyclomatic: st.cyclomatic
+        cognitive: st.cognitive
+        max_nesting: st.max_nesting
+    })
+
+    // 1. Cyclomatic complexity
+    if !f.is_test && st.cyclomatic > ctx.cfg.max_cyclomatic {
+        emit(
+            ctx,
+            .CyclomaticComplexity,
+            f.line,
+            f.col,
+            2,
+            f.name,
+            "function `${f.name}` has cyclomatic complexity ${st.cyclomatic} (limit: ${ctx.cfg.max_cyclomatic})",
+            "split branching logic into smaller focused helpers or table-driven dispatch",
+            mut report,
+        )
+    }
+
+    // 2. Cognitive complexity
+    if !f.is_test && st.cognitive > ctx.cfg.max_cognitive {
+        emit(
+            ctx,
+            .CognitiveComplexity,
+            f.line,
+            f.col,
+            2,
+            f.name,
+            "function `${f.name}` has cognitive complexity ${st.cognitive} (limit: ${ctx.cfg.max_cognitive})",
+            "reduce nesting with early returns (`let .Some(x) = ... else { return }`) or extract inner loops/branches",
+            mut report,
+        )
+    }
+
+    // 3. Excessive nesting
+    if st.max_nesting > ctx.cfg.max_nesting {
+        emit(
+            ctx,
+            .ExcessiveNesting,
+            f.line,
+            f.col,
+            2,
+            f.name,
+            "function `${f.name}` nests control flow ${st.max_nesting} levels deep (limit: ${ctx.cfg.max_nesting})",
+            "invert conditions with guard clauses (`if !ok { return }`) or extract inner blocks into helpers",
+            mut report,
+        )
+    }
+
+    // 4. Too many arguments
+    if !f.is_test && f.args > ctx.cfg.max_arguments {
+        emit(
+            ctx,
+            .TooManyArguments,
+            f.line,
+            f.col,
+            2,
+            f.name,
+            "function `${f.name}` takes ${f.args} arguments (limit: ${ctx.cfg.max_arguments})",
+            "group related parameters into an `Options`, `Config`, or `Params` struct",
+            mut report,
+        )
+    }
+
+    // 5. Too many lines
+    if !f.is_test && line_count > ctx.cfg.max_lines {
+        emit(
+            ctx,
+            .TooManyLines,
+            f.line,
+            f.col,
+            2,
+            f.name,
+            "function `${f.name}` is ${line_count} lines long (limit: ${ctx.cfg.max_lines})",
+            "break into smaller cohesive functions by phase or match arm family",
+            mut report,
+        )
+    }
+
+    // 6. Body-level readability, early-return, & Clippy idiom checks
+    check_body_patterns(fn_ctx, f, mut report)
+    check_early_return_opportunities(fn_ctx, f, mut report)
+    if !f.is_test {
+        check_redundant_return(fn_ctx, f, mut report)
+        check_magic_numbers(fn_ctx, f, mut report)
+    }
+}
+
+/// Recursively computes McCabe cyclomatic complexity, Sonar/Clippy cognitive complexity,
+/// and maximum control-flow nesting depth across `tokens[lo..hi)`.
+priv fn walk_complexity(
+    ctx: LintCtx,
+    f: FnSpan,
+    lo: u64,
+    hi: u64,
+    depth: u64,
+    mut st: ComplexityState,
+) {
+    if depth > st.max_nesting {
+        st.max_nesting = depth
+    }
+    let i = lo
+    let last_logic: u8 = 0 // 0 = none, 1 = &&, 2 = ||
+    while i < hi {
+        let tok = ctx.tokens[i]
+        if tok.is_comment() {
+            i += 1
+            continue
+        }
+        let k = tok.kind
+
+        // Reset logical operator sequence tracker at statement/delimiter boundaries.
+        if k is .Semi | .Comma | .Eq | .FatArrow | .LBrace | .RBrace {
+            last_logic = 0
+        }
+
+        if k is .AmpAmp {
+            st.cyclomatic += 1
+            if last_logic != 1 {
+                st.cognitive += 1
+                last_logic = 1
+            }
+            i += 1
+            continue
+        }
+        if k is .PipePipe {
+            st.cyclomatic += 1
+            if last_logic != 2 {
+                st.cognitive += 1
+                last_logic = 2
+            }
+            i += 1
+            continue
+        }
+        if k is .QuestionQuestion {
+            st.cyclomatic += 1
+            i += 1
+            continue
+        }
+        if k is .Question {
+            // `?` error propagation adds a branch; skip `?Discard` type bounds.
+            let prev = prev_code(ctx.tokens, i)
+            let is_bound = prev != NO_PAIR && (ctx.tokens[prev].kind is .Colon | .Plus)
+            if !is_bound {
+                st.cyclomatic += 1
+            }
+            i += 1
+            continue
+        }
+
+        if k is .Ident {
+            let w = tok.text(ctx.src)
+            // Direct recursion adds +1 cognitive complexity.
+            if !f.is_test && f.short_name != "" && w == f.short_name {
+                let nxt = next_code(ctx.tokens, i)
+                if nxt != NO_PAIR && ctx.tokens[nxt].kind is .LParen {
+                    st.cognitive += 1
+                }
+            }
+
+            if w == "if" {
+                let prev = prev_code(ctx.tokens, i)
+                let is_else_if = prev != NO_PAIR
+                    && ctx.tokens[prev].kind is .Ident
+                    && ctx.tokens[prev].text(ctx.src) == "else"
+                st.cyclomatic += 1
+                if is_else_if {
+                    // Hybrid increment: +1 (no nesting penalty for `else if`).
+                    st.cognitive += 1
+                } else {
+                    st.cognitive += 1 + depth
+                }
+                let brace = find_cond_brace(ctx, i + 1, hi)
+                if brace != NO_PAIR && brace < hi {
+                    // Walk condition expression for `&&`/`||`/`?`.
+                    walk_complexity(ctx, f, i + 1, brace, depth, mut st)
+                    let close = ctx.pair[brace]
+                    if close != NO_PAIR && close < hi {
+                        walk_complexity(ctx, f, brace + 1, close, depth + 1, mut st)
+                        i = close + 1
+                        last_logic = 0
+                        continue
+                    }
+                }
+            } else if w == "else" {
+                let nxt = next_code(ctx.tokens, i)
+                if nxt != NO_PAIR && nxt < hi && ctx.tokens[nxt].kind is .LBrace {
+                    // Plain `else { ... }`: +1 cognitive, body nested at `depth + 1`.
+                    st.cognitive += 1
+                    let close = ctx.pair[nxt]
+                    if close != NO_PAIR && close < hi {
+                        walk_complexity(ctx, f, nxt + 1, close, depth + 1, mut st)
+                        i = close + 1
+                        last_logic = 0
+                        continue
+                    }
+                }
+            } else if w == "while" || w == "for" || w == "loop" {
+                st.cyclomatic += 1
+                st.cognitive += 1 + depth
+                let brace = find_cond_brace(ctx, i + 1, hi)
+                if brace != NO_PAIR && brace < hi {
+                    walk_complexity(ctx, f, i + 1, brace, depth, mut st)
+                    let close = ctx.pair[brace]
+                    if close != NO_PAIR && close < hi {
+                        walk_complexity(ctx, f, brace + 1, close, depth + 1, mut st)
+                        i = close + 1
+                        last_logic = 0
+                        continue
+                    }
+                }
+            } else if w == "match" {
+                // Cognitive complexity charges +1 + depth for the whole `match` (not per arm!).
+                st.cognitive += 1 + depth
+                let brace = find_cond_brace(ctx, i + 1, hi)
+                if brace != NO_PAIR && brace < hi {
+                    walk_complexity(ctx, f, i + 1, brace, depth, mut st)
+                    let close = ctx.pair[brace]
+                    if close != NO_PAIR && close < hi {
+                        let arms = count_top_arrows(ctx.tokens, ctx.pair, brace + 1, close)
+                        if arms > 1 {
+                            st.cyclomatic += arms - 1
+                        }
+                        walk_complexity(ctx, f, brace + 1, close, depth + 1, mut st)
+                        i = close + 1
+                        last_logic = 0
+                        continue
+                    }
+                }
+            } else if w == "catch" {
+                let nxt = next_code(ctx.tokens, i)
+                if nxt != NO_PAIR && nxt < hi && ctx.tokens[nxt].kind is .LBrace {
+                    st.cognitive += 1 + depth
+                    let close = ctx.pair[nxt]
+                    if close != NO_PAIR && close < hi {
+                        let arms = count_top_arrows(ctx.tokens, ctx.pair, nxt + 1, close)
+                        st.cyclomatic += if arms > 0 { arms } else { 1 }
+                        walk_complexity(ctx, f, nxt + 1, close, depth + 1, mut st)
+                        i = close + 1
+                        last_logic = 0
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Nested closure `{ x => ... }` increments nesting depth for inner control flow.
+        if k is .LBrace {
+            let close = ctx.pair[i]
+            if close != NO_PAIR && close < hi {
+                let next_depth = if is_closure_brace(ctx.tokens, ctx.pair, i, close) {
+                    depth + 1
+                } else {
+                    depth
+                }
+                walk_complexity(ctx, f, i + 1, close, next_depth, mut st)
+                i = close + 1
+                continue
+            }
+        }
+
+        i += 1
+    }
+}
+
+priv fn find_cond_brace(ctx: LintCtx, start: u64, limit: u64) -> u64 {
+    let i = start
+    while i < limit {
+        let k = ctx.tokens[i].kind
+        if k is .LParen | .LBracket {
+            let m = ctx.pair[i]
+            if m == NO_PAIR || m >= limit {
+                return NO_PAIR
+            }
+            i = m + 1
+            continue
+        }
+        if k is .LBrace {
+            // Skip struct pattern `{ .. }` inside `if x is .Foo { .. } { body }`.
+            let m = ctx.pair[i]
+            if m != NO_PAIR && m < limit {
+                let nxt = next_code(ctx.tokens, m)
+                if nxt != NO_PAIR && nxt < limit && (ctx.tokens[nxt].kind is .LBrace | .AmpAmp | .PipePipe) {
+                    i = m + 1
+                    continue
+                }
+            }
+            return i
+        }
+        if k is .Semi | .RBrace {
+            return NO_PAIR
+        }
+        i += 1
+    }
+    NO_PAIR
+}
+
+priv fn count_top_arrows(tokens: [Token], pair: [u64], lo: u64, hi: u64) -> u64 {
+    let count: u64 = 0
+    let i = lo
+    while i < hi {
+        let k = tokens[i].kind
+        if k is .LParen | .LBracket | .LBrace {
+            let m = pair[i]
+            if m != NO_PAIR && m < hi {
+                i = m + 1
+                continue
+            }
+        }
+        if k is .FatArrow {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn is_closure_brace(tokens: [Token], pair: [u64], open: u64, close: u64) -> bool {
+    let i = open + 1
+    let seen: u64 = 0
+    while i < close && seen < 32 {
+        let tok = tokens[i]
+        if tok.is_comment() {
+            i += 1
+            continue
+        }
+        let k = tok.kind
+        if k is .FatArrow {
+            return true
+        }
+        if k is .Semi | .LBrace | .RBrace {
+            return false
+        }
+        if k is .LParen | .LBracket {
+            let m = pair[i]
+            if m == NO_PAIR || m >= close {
+                return false
+            }
+            i = m + 1
+            seen += 1
+            continue
+        }
+        if tok.newlines_before > 0 && seen > 0 {
+            return false
+        }
+        seen += 1
+        i += 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Body-level Clippy & vertical readability lints
+// ---------------------------------------------------------------------------
+
+priv fn check_body_patterns(ctx: LintCtx, f: FnSpan, mut report: Report) {
+    let i = f.body_open + 1
+    while i < f.body_close {
+        let tok = ctx.tokens[i]
+        if tok.is_comment() {
+            i += 1
+            continue
+        }
+        let k = tok.kind
+
+        if k is .Ident {
+            let w = tok.text(ctx.src)
+            if w == "if" {
+                check_if_patterns(ctx, f, i, mut report)
+            } else if w == "else" {
+                check_else_patterns(ctx, f, i, mut report)
+            } else if w == "while" || w == "for" {
+                check_empty_control_block(ctx, f, i, w.to_owned(), mut report)
+            } else if w == "match" {
+                check_inline_match_blocks(ctx, f, i, mut report)
+            }
+            check_manual_compound_assign(ctx, f, i, mut report)
+        }
+
+        if k is .EqEq | .NotEq {
+            check_bool_comparison(ctx, f, i, mut report)
+        }
+
+        if k is .LBrace {
+            check_wide_struct_literal(ctx, f, i, mut report)
+        }
+
+        i += 1
+    }
+}
+
+/// Checks `complex_boolean_expr`, `inline_multi_branch_if`, `collapsible_if`, and `empty_block` on `if`.
+priv fn check_if_patterns(ctx: LintCtx, f: FnSpan, if_idx: u64, mut report: Report) {
+    let brace = find_cond_brace(ctx, if_idx + 1, f.body_close)
+    if brace == NO_PAIR || brace >= f.body_close {
+        return
+    }
+    let close = ctx.pair[brace]
+    if close == NO_PAIR || close >= f.body_close {
+        return
+    }
+
+    // 1. Complex boolean condition (`>= max_boolean_ops` logical ops in one `if` header).
+    let bool_ops = count_bool_ops(ctx.tokens, if_idx + 1, brace)
+    if bool_ops >= ctx.cfg.max_boolean_ops {
+        emit(
+            ctx,
+            .ComplexBooleanExpr,
+            ctx.tokens[if_idx].line,
+            ctx.tokens[if_idx].col,
+            2,
+            f.name,
+            "condition chains $bool_ops boolean operators (limit: ${ctx.cfg.max_boolean_ops - 1})",
+            "extract sub-conditions into a named `let` binding or predicate helper function",
+            mut report,
+        )
+    }
+
+    // 2. Empty `if` block with no comments.
+    if is_truly_empty_brace(ctx.tokens, brace, close) {
+        emit(
+            ctx,
+            .EmptyBlock,
+            ctx.tokens[brace].line,
+            ctx.tokens[brace].col,
+            2,
+            f.name,
+            "empty `if` block with no comment",
+            "remove the dead branch or add a comment explaining why it is intentionally empty",
+            mut report,
+        )
+    }
+
+    // 3. Inline multi-branch `if ... { ... } else if ...` on a single line.
+    let prev = prev_code(ctx.tokens, if_idx)
+    let is_else_if = prev != NO_PAIR
+        && ctx.tokens[prev].kind is .Ident
+        && ctx.tokens[prev].text(ctx.src) == "else"
+    if !is_else_if {
+        let after = next_code(ctx.tokens, close)
+        if after != NO_PAIR && ctx.tokens[after].kind is .Ident && ctx.tokens[after].text(ctx.src) == "else" {
+            let after_else = next_code(ctx.tokens, after)
+            if after_else != NO_PAIR && ctx.tokens[after_else].line == ctx.tokens[if_idx].line {
+                let is_chain = ctx.tokens[after_else].kind is .Ident && ctx.tokens[after_else].text(ctx.src) == "if"
+                let has_semi = range_has_semi(ctx.tokens, brace, close)
+                if is_chain || has_semi {
+                    emit(
+                        ctx,
+                        .InlineMultiBranchIf,
+                        ctx.tokens[if_idx].line,
+                        ctx.tokens[if_idx].col,
+                        2,
+                        f.name,
+                        "multi-branch `if`/`else` chain packed onto a single line",
+                        "expand each branch onto its own vertical block (or run `blood-fmt`)",
+                        mut report,
+                    )
+                }
+            }
+        }
+    }
+
+    // 4. Needless `else` after unconditional `return`/`break`/`continue`/`fail` in the `if` branch.
+    let outer_after = next_code(ctx.tokens, close)
+    let outer_has_else = outer_after != NO_PAIR
+        && ctx.tokens[outer_after].kind is .Ident
+        && ctx.tokens[outer_after].text(ctx.src) == "else"
+    if outer_has_else && block_ends_with_exit(ctx, brace, close) {
+        let after_else = next_code(ctx.tokens, outer_after)
+        if after_else != NO_PAIR && ctx.tokens[after_else].kind is .LBrace {
+            let eclose = ctx.pair[after_else]
+            if eclose != NO_PAIR && eclose < f.body_close && ctx.tokens[after_else].line != ctx.tokens[eclose].line {
+                emit(
+                    ctx,
+                    .NeedlessElse,
+                    ctx.tokens[outer_after].line,
+                    ctx.tokens[outer_after].col,
+                    4,
+                    f.name,
+                    "unnecessary `else` block after an unconditional early exit in `if`",
+                    "drop the `else` wrapper and un-indent its body to flatten control flow",
+                    mut report,
+                )
+            }
+        }
+    }
+
+    // 5. Collapsible `if a { if b { ... } }` with no `else` on either `if`.
+    if !outer_has_else {
+        let inner = next_code(ctx.tokens, brace)
+        if inner != NO_PAIR && inner < close && ctx.tokens[inner].kind is .Ident && ctx.tokens[inner].text(ctx.src) == "if" {
+            let inner_brace = find_cond_brace(ctx, inner + 1, close)
+            if inner_brace != NO_PAIR && inner_brace < close {
+                let inner_close = ctx.pair[inner_brace]
+                if inner_close != NO_PAIR && inner_close < close {
+                    let after_inner = next_code(ctx.tokens, inner_close)
+                    if after_inner == close {
+                        emit(
+                            ctx,
+                            .CollapsibleIf,
+                            ctx.tokens[if_idx].line,
+                            ctx.tokens[if_idx].col,
+                            2,
+                            f.name,
+                            "nested `if` without `else` can be collapsed into a single `if`",
+                            "combine both conditions with `&&` (e.g. `if a && b { ... }`)",
+                            mut report,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Checks `collapsible_else_if` and `empty_block` on `else { ... }`.
+priv fn check_else_patterns(ctx: LintCtx, f: FnSpan, else_idx: u64, mut report: Report) {
+    let brace = next_code(ctx.tokens, else_idx)
+    if brace == NO_PAIR || brace >= f.body_close || !(ctx.tokens[brace].kind is .LBrace) {
+        return
+    }
+    let close = ctx.pair[brace]
+    if close == NO_PAIR || close >= f.body_close {
+        return
+    }
+    if is_truly_empty_brace(ctx.tokens, brace, close) {
+        emit(
+            ctx,
+            .EmptyBlock,
+            ctx.tokens[brace].line,
+            ctx.tokens[brace].col,
+            2,
+            f.name,
+            "empty `else` block with no comment",
+            "remove the empty `else` block",
+            mut report,
+        )
+        return
+    }
+    let inner = next_code(ctx.tokens, brace)
+    if inner != NO_PAIR && inner < close && ctx.tokens[inner].kind is .Ident && ctx.tokens[inner].text(ctx.src) == "if" {
+        let end_if = find_if_chain_end(ctx, inner, close)
+        if end_if != NO_PAIR && next_code(ctx.tokens, end_if) == close {
+            emit(
+                ctx,
+                .CollapsibleElseIf,
+                ctx.tokens[else_idx].line,
+                ctx.tokens[else_idx].col,
+                4,
+                f.name,
+                "`else { if ... }` can be collapsed to `else if ...`",
+                "replace `else { if ... }` with `else if ...` to remove a nesting level",
+                mut report,
+            )
+        }
+    }
+}
+
+priv fn find_if_chain_end(ctx: LintCtx, if_idx: u64, limit: u64) -> u64 {
+    let cur = if_idx
+    let last_close = NO_PAIR
+    while cur < limit {
+        let b = find_cond_brace(ctx, cur + 1, limit)
+        if b == NO_PAIR || b >= limit {
+            return NO_PAIR
+        }
+        let c = ctx.pair[b]
+        if c == NO_PAIR || c >= limit {
+            return NO_PAIR
+        }
+        last_close = c
+        let after = next_code(ctx.tokens, c)
+        if after == NO_PAIR || after >= limit || !(ctx.tokens[after].kind is .Ident) || ctx.tokens[after].text(ctx.src) != "else" {
+            break
+        }
+        let ae = next_code(ctx.tokens, after)
+        if ae == NO_PAIR || ae >= limit {
+            break
+        }
+        if ctx.tokens[ae].kind is .Ident && ctx.tokens[ae].text(ctx.src) == "if" {
+            cur = ae
+        } else if ctx.tokens[ae].kind is .LBrace {
+            let ec = ctx.pair[ae]
+            if ec == NO_PAIR || ec >= limit {
+                return NO_PAIR
+            }
+            last_close = ec
+            break
+        } else {
+            break
+        }
+    }
+    last_close
+}
+
+priv fn check_empty_control_block(ctx: LintCtx, f: FnSpan, kw_idx: u64, kw: str, mut report: Report) {
+    let brace = find_cond_brace(ctx, kw_idx + 1, f.body_close)
+    if brace == NO_PAIR || brace >= f.body_close {
+        return
+    }
+    let close = ctx.pair[brace]
+    if close == NO_PAIR || close >= f.body_close {
+        return
+    }
+    if is_truly_empty_brace(ctx.tokens, brace, close) {
+        emit(
+            ctx,
+            .EmptyBlock,
+            ctx.tokens[brace].line,
+            ctx.tokens[brace].col,
+            2,
+            f.name,
+            "empty `$kw` block with no comment",
+            "remove the empty loop or document why it has no body",
+            mut report,
+        )
+    }
+}
+
+priv fn is_truly_empty_brace(tokens: [Token], open: u64, close: u64) -> bool {
+    open + 1 == close
+}
+
+priv fn count_bool_ops(tokens: [Token], lo: u64, hi: u64) -> u64 {
+    let count: u64 = 0
+    let i = lo
+    while i < hi {
+        if tokens[i].kind is .AmpAmp | .PipePipe {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn range_has_semi(tokens: [Token], lo: u64, hi: u64) -> bool {
+    let i = lo + 1
+    while i < hi {
+        if tokens[i].kind is .Semi {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Checks `inline_match_block`: match arms with multi-statement `{ ... }` blocks on one line.
+priv fn check_inline_match_blocks(ctx: LintCtx, f: FnSpan, match_idx: u64, mut report: Report) {
+    let brace = find_cond_brace(ctx, match_idx + 1, f.body_close)
+    if brace == NO_PAIR || brace >= f.body_close {
+        return
+    }
+    let close = ctx.pair[brace]
+    if close == NO_PAIR || close >= f.body_close {
+        return
+    }
+    let i = brace + 1
+    while i < close {
+        let k = ctx.tokens[i].kind
+        if k is .LParen | .LBracket | .LBrace {
+            let m = ctx.pair[i]
+            if m != NO_PAIR && m < close {
+                i = m + 1
+                continue
+            }
+        }
+        if k is .FatArrow {
+            let body = next_code(ctx.tokens, i)
+            if body != NO_PAIR && body < close && ctx.tokens[body].kind is .LBrace {
+                let bclose = ctx.pair[body]
+                if bclose != NO_PAIR && bclose < close && ctx.tokens[body].line == ctx.tokens[bclose].line {
+                    if range_has_semi(ctx.tokens, body, bclose) {
+                        emit(
+                            ctx,
+                            .InlineMatchBlock,
+                            ctx.tokens[body].line,
+                            ctx.tokens[body].col,
+                            ctx.tokens[bclose].col - ctx.tokens[body].col + 1,
+                            f.name,
+                            "match arm packs multiple statements into a single-line block",
+                            "expand the match arm block onto multiple vertical lines (or run `blood-fmt`)",
+                            mut report,
+                        )
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Checks `bool_comparison`: `x == true`, `x == false`, `x != true`, `x != false`.
+priv fn check_bool_comparison(ctx: LintCtx, f: FnSpan, op_idx: u64, mut report: Report) {
+    let prev = prev_code(ctx.tokens, op_idx)
+    let next = next_code(ctx.tokens, op_idx)
+    if prev == NO_PAIR || next == NO_PAIR {
+        return
+    }
+    let lhs_bool = ctx.tokens[prev].kind is .Ident && (ctx.tokens[prev].text(ctx.src) == "true" || ctx.tokens[prev].text(ctx.src) == "false")
+    let rhs_bool = ctx.tokens[next].kind is .Ident && (ctx.tokens[next].text(ctx.src) == "true" || ctx.tokens[next].text(ctx.src) == "false")
+    if lhs_bool || rhs_bool {
+        let lit = if rhs_bool { ctx.tokens[next].text(ctx.src) } else { ctx.tokens[prev].text(ctx.src) }
+        let op = ctx.tokens[op_idx].text(ctx.src)
+        emit(
+            ctx,
+            .BoolComparison,
+            ctx.tokens[op_idx].line,
+            ctx.tokens[op_idx].col,
+            2,
+            f.name,
+            "redundant boolean comparison `$op $lit`",
+            "use the boolean expression directly (`cond` or `!cond`) instead of comparing with `$lit`",
+            mut report,
+        )
+    }
+}
+
+/// Checks `manual_compound_assign`: `x = x + y` -> `x += y`.
+priv fn check_manual_compound_assign(ctx: LintCtx, f: FnSpan, ident_idx: u64, mut report: Report) {
+    // Must start a statement (not `let x = ...` and not `a.x = ...`).
+    let prev = prev_code(ctx.tokens, ident_idx)
+    if prev != NO_PAIR {
+        let pk = ctx.tokens[prev].kind
+        if pk is .Dot {
+            return
+        }
+        if pk is .Ident && ctx.tokens[prev].text(ctx.src) == "let" {
+            return
+        }
+    }
+    let eq_idx = next_code(ctx.tokens, ident_idx)
+    if eq_idx == NO_PAIR || !(ctx.tokens[eq_idx].kind is .Eq) {
+        return
+    }
+    let rhs1 = next_code(ctx.tokens, eq_idx)
+    if rhs1 == NO_PAIR || !(ctx.tokens[rhs1].kind is .Ident) {
+        return
+    }
+    if ctx.tokens[rhs1].text(ctx.src) != ctx.tokens[ident_idx].text(ctx.src) {
+        return
+    }
+    let op_idx = next_code(ctx.tokens, rhs1)
+    if op_idx == NO_PAIR {
+        return
+    }
+    let op_str = match ctx.tokens[op_idx].kind {
+        .Plus => "+="
+        .Minus => "-="
+        .Star => "*="
+        .Slash => "/="
+        .Percent => "%="
+        .Amp => "&="
+        .Pipe => "|="
+        .Caret => "^="
+        .LtLt => "<<="
+        .GtGt => ">>="
+        _ => ""
+    }
+    if op_str == "" {
+        return
+    }
+    let name = ctx.tokens[ident_idx].text(ctx.src)
+    emit(
+        ctx,
+        .ManualCompoundAssign,
+        ctx.tokens[ident_idx].line,
+        ctx.tokens[ident_idx].col,
+        name.len(),
+        f.name,
+        "manual compound assignment can use `$op_str`",
+        "simplify to `$name $op_str ...`",
+        mut report,
+    )
+}
+
+/// Checks `wide_struct_literal`: single-line struct literals with `>= max_inline_struct_fields` fields.
+priv fn check_wide_struct_literal(ctx: LintCtx, f: FnSpan, open: u64, mut report: Report) {
+    let close = ctx.pair[open]
+    if close == NO_PAIR || close >= f.body_close {
+        return
+    }
+    if ctx.tokens[open].line != ctx.tokens[close].line {
+        return
+    }
+    let prev = prev_code(ctx.tokens, open)
+    if prev == NO_PAIR || !(ctx.tokens[prev].kind is .Ident) {
+        return
+    }
+    let head = ctx.tokens[prev].text(ctx.src)
+    if head.len() == 0 {
+        return
+    }
+    let b0 = head.byte(0)
+    if b0 < 'A' || b0 > 'Z' {
+        return
+    }
+    // Exclude destructuring patterns right before `=>` or `=`.
+    let after = next_code(ctx.tokens, close)
+    if after != NO_PAIR && (ctx.tokens[after].kind is .FatArrow | .Eq) {
+        return
+    }
+    // Count top-level `field: val` colons inside `{ ... }`.
+    let colons: u64 = 0
+    let i = open + 1
+    while i < close {
+        let k = ctx.tokens[i].kind
+        if k is .LParen | .LBracket | .LBrace {
+            let m = ctx.pair[i]
+            if m != NO_PAIR && m < close {
+                i = m + 1
+                continue
+            }
+        }
+        if k is .Colon {
+            colons += 1
+        }
+        i += 1
+    }
+    if colons >= ctx.cfg.max_inline_struct_fields {
+        emit(
+            ctx,
+            .WideStructLiteral,
+            ctx.tokens[prev].line,
+            ctx.tokens[prev].col,
+            head.len(),
+            f.name,
+            "single-line struct literal `$head { ... }` packs $colons fields onto one line",
+            "format each field on its own vertical line (or run `blood-fmt`)",
+            mut report,
+        )
+    }
+}
+
+/// Checks `redundant_return`: trailing `return expr` as the last statement of a function body.
+priv fn check_redundant_return(ctx: LintCtx, f: FnSpan, mut report: Report) {
+    // Walk top-level statements in `f.body_open + 1 .. f.body_close` to find the start of the last statement.
+    let last_stmt_start = NO_PAIR
+    let i = f.body_open + 1
+    let new_stmt = true
+    while i < f.body_close {
+        let tok = ctx.tokens[i]
+        if tok.is_comment() {
+            i += 1
+            continue
+        }
+        if tok.kind is .Semi {
+            new_stmt = true
+            i += 1
+            continue
+        }
+        if new_stmt || tok.newlines_before > 0 {
+            if new_stmt {
+                last_stmt_start = i
+                new_stmt = false
+            } else {
+                let prev = prev_code(ctx.tokens, i)
+                if prev != NO_PAIR && !(ctx.tokens[prev].kind is .Eq | .Plus | .Minus | .Star | .Slash | .AmpAmp | .PipePipe | .QuestionQuestion | .Comma | .Colon | .Dot) {
+                    if !(tok.kind is .AmpAmp | .PipePipe | .QuestionQuestion | .Dot) && !(tok.kind is .Ident && (tok.text(ctx.src) == "else" || tok.text(ctx.src) == "catch")) {
+                        last_stmt_start = i
+                    }
+                }
+            }
+        }
+        if tok.kind is .LParen | .LBracket | .LBrace {
+            let m = ctx.pair[i]
+            if m != NO_PAIR && m < f.body_close {
+                i = m + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    if last_stmt_start != NO_PAIR && ctx.tokens[last_stmt_start].kind is .Ident && ctx.tokens[last_stmt_start].text(ctx.src) == "return" {
+        let nxt = next_code(ctx.tokens, last_stmt_start)
+        if nxt != NO_PAIR && nxt < f.body_close && ctx.tokens[nxt].line == ctx.tokens[last_stmt_start].line {
+            emit(
+                ctx,
+                .RedundantReturn,
+                ctx.tokens[last_stmt_start].line,
+                ctx.tokens[last_stmt_start].col,
+                6,
+                f.name,
+                "trailing `return` at the end of `${f.name}` is redundant",
+                "omit `return` and let the final expression be the return value",
+                mut report,
+            )
+        }
+    }
+}
+
+/// Checks pedantic `magic_number`: unexplained non-trivial numeric literals inside function bodies.
+priv fn check_magic_numbers(ctx: LintCtx, f: FnSpan, mut report: Report) {
+    if !ctx.cfg.is_enabled(.MagicNumber) {
+        return
+    }
+    let i = f.body_open + 1
+    while i < f.body_close {
+        let tok = ctx.tokens[i]
+        if tok.kind is .Number {
+            let text = tok.text(ctx.src)
+            if !is_trivial_number(text) {
+                // Skip tuple index `.0`, `.1` and `const` declarations.
+                let prev = prev_code(ctx.tokens, i)
+                let after_dot = prev != NO_PAIR && ctx.tokens[prev].kind is .Dot
+                if !after_dot {
+                    emit(
+                        ctx,
+                        .MagicNumber,
+                        tok.line,
+                        tok.col,
+                        tok.hi - tok.lo,
+                        f.name,
+                        "unexplained numeric literal `$text` in `${f.name}`",
+                        "extract `$text` into a named `const` so its meaning is self-documenting",
+                        mut report,
+                    )
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn is_trivial_number(text: view str) -> bool {
+    if text.starts_with("0x") || text.starts_with("0X") || text.starts_with("0b") || text.starts_with("0o") {
+        return true
+    }
+    // Strip integer/float suffixes for comparison.
+    let end = text.len()
+    let i: u64 = 0
+    while i < end {
+        let b = text.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            end = i
+            break
+        }
+        i += 1
+    }
+    let core = text[0..end]
+    core == "0"
+        || core == "1"
+        || core == "2"
+        || core == "3"
+        || core == "4"
+        || core == "8"
+        || core == "10"
+        || core == "16"
+        || core == "32"
+        || core == "64"
+        || core == "100"
+        || core == "128"
+        || core == "256"
+        || core == "512"
+        || core == "1024"
+        || core == "0.0"
+        || core == "1.0"
+        || core == "2.0"
+}
+
+// ---------------------------------------------------------------------------
+// File-level checks
+// ---------------------------------------------------------------------------
+
+/// Checks `dense_line`: lines exceeding `cfg.max_line_width` (ignoring pure comments and long string lines).
+priv fn check_dense_lines(ctx: LintCtx, mut report: Report) {
+    let line_no: u64 = 1
+    for line in ctx.lines {
+        let len = line.len()
+        if len > ctx.cfg.max_line_width {
+            let trimmed = line.trim()
+            let is_comment = trimmed.starts_with("//")
+            let has_url = trimmed.contains("http://") || trimmed.contains("https://")
+            let mostly_string = count_quotes(trimmed) >= 2 && trimmed.contains("\\\"")
+            if !is_comment && !has_url && !mostly_string {
+                emit(
+                    ctx,
+                    .DenseLine,
+                    line_no,
+                    ctx.cfg.max_line_width + 1,
+                    len - ctx.cfg.max_line_width,
+                    "",
+                    "line is $len columns wide (limit: ${ctx.cfg.max_line_width})",
+                    "wrap arguments, conditions, or struct fields vertically (or run `blood-fmt`)",
+                    mut report,
+                )
+            }
+        }
+        line_no += 1
+    }
+}
+
+priv fn count_quotes(s: view str) -> u64 {
+    let bytes: [u8] = s
+    let n: u64 = 0
+    for b in bytes {
+        if b == '"' {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Checks `semicolon_chain` and `legacy_semicolon`.
+priv fn check_legacy_semicolons_and_chains(ctx: LintCtx, mut report: Report) {
+    let n = ctx.tokens.len()
+    let i: u64 = 0
+    let bracket_depth: u64 = 0
+    let flagged_chain_lines = Set.new<u64>()
+    while i < n {
+        let tok = ctx.tokens[i]
+        if tok.kind is .LBracket {
+            bracket_depth += 1
+        } else if tok.kind is .RBracket && bracket_depth > 0 {
+            bracket_depth -= 1
+        } else if tok.kind is .Semi && bracket_depth == 0 {
+            let nxt = next_code(ctx.tokens, i)
+            let same_line_stmt = nxt != NO_PAIR
+                && ctx.tokens[nxt].line == tok.line
+                && !(ctx.tokens[nxt].kind is .RBrace | .RParen | .RBracket | .Semi)
+            if same_line_stmt {
+                if !flagged_chain_lines.contains(tok.line) {
+                    let _ = flagged_chain_lines.insert(tok.line)
+                    emit(
+                        ctx,
+                        .SemicolonChain,
+                        tok.line,
+                        tok.col,
+                        1,
+                        "",
+                        "multiple semicolon-separated statements packed on one line",
+                        "put each statement on its own vertical line (or run `blood-fmt`)",
+                        mut report,
+                    )
+                }
+            } else {
+                emit(
+                    ctx,
+                    .LegacySemicolon,
+                    tok.line,
+                    tok.col,
+                    1,
+                    "",
+                    "unnecessary trailing semicolon",
+                    "Blood omits trailing `;` — remove it",
+                    mut report,
+                )
+            }
+        }
+        i += 1
+    }
+}
+
+/// Checks `legacy_option_variant`: `Option.Some { value: ... }` / `Result.Ok { value: ... }` / `Result.Err { error: ... }`.
+priv fn check_legacy_option_variants(ctx: LintCtx, mut report: Report) {
+    let n = ctx.tokens.len()
+    let i: u64 = 0
+    while i + 5 < n {
+        if ctx.tokens[i].kind is .Ident && ctx.tokens[i + 1].kind is .Dot && ctx.tokens[i + 2].kind is .Ident && ctx.tokens[i + 3].kind is .LBrace && ctx.tokens[i + 4].kind is .Ident && ctx.tokens[i + 5].kind is .Colon {
+            let ty = ctx.tokens[i].text(ctx.src)
+            let variant = ctx.tokens[i + 2].text(ctx.src)
+            let field = ctx.tokens[i + 4].text(ctx.src)
+            let is_legacy = (ty == "Option" && variant == "Some" && field == "value")
+                || (ty == "Result" && variant == "Ok" && field == "value")
+                || (ty == "Result" && variant == "Err" && field == "error")
+            if is_legacy {
+                emit(
+                    ctx,
+                    .LegacyOptionVariant,
+                    ctx.tokens[i].line,
+                    ctx.tokens[i].col,
+                    ty.len() + 1 + variant.len(),
+                    "",
+                    "legacy verbose variant `$ty.$variant { $field: ... }`",
+                    "use canonical shorthand `.$variant(...)`",
+                    mut report,
+                )
+            }
+        }
+        i += 1
+    }
+}
+
+/// Checks pedantic `missing_pub_doc`: `pub fn`/`pub struct`/`pub enum` without a `///` doc comment above it.
+priv fn check_missing_pub_docs(ctx: LintCtx, mut report: Report) {
+    if !ctx.cfg.is_enabled(.MissingPubDoc) || ctx.is_test_file {
+        return
+    }
+    let n = ctx.tokens.len()
+    let i: u64 = 0
+    let brace_depth: u64 = 0
+    while i < n {
+        let tok = ctx.tokens[i]
+        if tok.kind is .LBrace {
+            brace_depth += 1
+        } else if tok.kind is .RBrace && brace_depth > 0 {
+            brace_depth -= 1
+        } else if brace_depth == 0 && tok.kind is .Ident && tok.text(ctx.src) == "pub" {
+            let nxt = next_code(ctx.tokens, i)
+            if nxt != NO_PAIR && ctx.tokens[nxt].kind is .Ident {
+                let kw = ctx.tokens[nxt].text(ctx.src)
+                if kw == "fn" || kw == "struct" || kw == "enum" || kw == "trait" || kw == "service" {
+                    if !has_preceding_doc_comment(ctx.tokens, i) {
+                        let name_tok = next_code(ctx.tokens, nxt)
+                        let decl_name = if name_tok != NO_PAIR { ctx.tokens[name_tok].text(ctx.src) } else { kw }
+                        if decl_name != "main" {
+                            emit(
+                                ctx,
+                                .MissingPubDoc,
+                                tok.line,
+                                tok.col,
+                                3,
+                                "",
+                                "public `$kw $decl_name` is missing a `///` doc comment",
+                                "add a `///` doc comment explaining the contract or invariant",
+                                mut report,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn has_preceding_doc_comment(tokens: [Token], pub_idx: u64) -> bool {
+    let i = pub_idx
+    while i > 0 {
+        i -= 1
+        let tok = tokens[i]
+        if tok.kind is .DocComment {
+            return true
+        }
+        if tok.kind is .LineComment {
+            continue
+        }
+        // Walk back over leading `@attr(...)` lines attached to this declaration.
+        if tok.kind is .RParen || tok.kind is .Ident || tok.kind is .At || tok.kind is .Comma || tok.kind is .Colon || tok.kind is .Dot || tok.kind is .String {
+            if tok.newlines_before >= 2 {
+                return false
+            }
+            continue
+        }
+        return false
+    }
+    false
+}
+
+/// Checks pedantic `unexplained_todo`: `TODO`, `FIXME`, `HACK` comments.
+priv fn check_todos(ctx: LintCtx, mut report: Report) {
+    if !ctx.cfg.is_enabled(.UnexplainedTodo) {
+        return
+    }
+    for tok in ctx.tokens {
+        if tok.is_comment() {
+            let t = tok.text(ctx.src)
+            if t.contains("TODO") || t.contains("FIXME") || t.contains("HACK") {
+                emit(
+                    ctx,
+                    .UnexplainedTodo,
+                    tok.line,
+                    tok.col,
+                    tok.hi - tok.lo,
+                    "",
+                    "TODO/FIXME/HACK marker left in source",
+                    "resolve the marker or track it in an issue",
+                    mut report,
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Swift-style early-return (`let ... else` / guard) & Blood style-guide passes
+// ---------------------------------------------------------------------------
+
+/// Checks whether the final top-level statement inside `(open..close)` begins with
+/// `return`, `break`, `continue`, or `fail`.
+priv fn block_ends_with_exit(ctx: LintCtx, open: u64, close: u64) -> bool {
+    let last_start = NO_PAIR
+    let i = open + 1
+    let new_stmt = true
+    while i < close {
+        let tok = ctx.tokens[i]
+        if tok.is_comment() {
+            i += 1
+            continue
+        }
+        if tok.kind is .Semi {
+            new_stmt = true
+            i += 1
+            continue
+        }
+        if new_stmt || tok.newlines_before > 0 {
+            if new_stmt {
+                last_start = i
+                new_stmt = false
+            } else {
+                let prev = prev_code(ctx.tokens, i)
+                if prev != NO_PAIR && !(ctx.tokens[prev].kind is .Eq | .Plus | .Minus | .Star | .Slash | .AmpAmp | .PipePipe | .QuestionQuestion | .Comma | .Colon | .Dot) {
+                    if !(tok.kind is .AmpAmp | .PipePipe | .QuestionQuestion | .Dot) && !(tok.kind is .Ident && (tok.text(ctx.src) == "else" || tok.text(ctx.src) == "catch")) {
+                        last_start = i
+                    }
+                }
+            }
+        }
+        if tok.kind is .LParen | .LBracket | .LBrace {
+            let m = ctx.pair[i]
+            if m != NO_PAIR && m < close {
+                i = m + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    if last_start == NO_PAIR || !(ctx.tokens[last_start].kind is .Ident) {
+        return false
+    }
+    let w = ctx.tokens[last_start].text(ctx.src)
+    w == "return" || w == "break" || w == "continue" || w == "fail"
+}
+
+/// Checks `prefer_let_else` (Swift `guard let` -> Blood `let .Some(x) = ... else { return }`)
+/// and `early_return_guard` (invert long tail `if cond { ... }` into `if !cond { return }`).
+priv fn check_early_return_opportunities(ctx: LintCtx, f: FnSpan, mut report: Report) {
+    // Check top-level tail of the function body AND top-level tails of `for`/`while` loop bodies.
+    check_block_tail_guard(ctx, f, f.body_open, f.body_close, "return", mut report)
+
+    let i = f.body_open + 1
+    while i < f.body_close {
+        if ctx.tokens[i].kind is .Ident {
+            let w = ctx.tokens[i].text(ctx.src)
+            if w == "for" || w == "while" {
+                let lbrace = find_cond_brace(ctx, i + 1, f.body_close)
+                if lbrace != NO_PAIR && lbrace < f.body_close {
+                    let lclose = ctx.pair[lbrace]
+                    if lclose != NO_PAIR && lclose < f.body_close {
+                        check_block_tail_guard(ctx, f, lbrace, lclose, "continue", mut report)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn check_block_tail_guard(
+    ctx: LintCtx,
+    f: FnSpan,
+    block_open: u64,
+    block_close: u64,
+    exit_kw: str,
+    mut report: Report,
+) {
+    // Walk top-level statements inside `(block_open..block_close)` to find the final statement.
+    let last_stmt = NO_PAIR
+    let i = block_open + 1
+    let new_stmt = true
+    while i < block_close {
+        let tok = ctx.tokens[i]
+        if tok.is_comment() {
+            i += 1
+            continue
+        }
+        if tok.kind is .Semi {
+            new_stmt = true
+            i += 1
+            continue
+        }
+        if new_stmt || tok.newlines_before > 0 {
+            if new_stmt {
+                last_stmt = i
+                new_stmt = false
+            } else {
+                let prev = prev_code(ctx.tokens, i)
+                if prev != NO_PAIR && !(ctx.tokens[prev].kind is .Eq | .Plus | .Minus | .Star | .Slash | .AmpAmp | .PipePipe | .QuestionQuestion | .Comma | .Colon | .Dot) {
+                    if !(tok.kind is .AmpAmp | .PipePipe | .QuestionQuestion | .Dot) && !(tok.kind is .Ident && (tok.text(ctx.src) == "else" || tok.text(ctx.src) == "catch")) {
+                        last_stmt = i
+                    }
+                }
+            }
+        }
+        if tok.kind is .LParen | .LBracket | .LBrace {
+            let m = ctx.pair[i]
+            if m != NO_PAIR && m < block_close {
+                i = m + 1
+                continue
+            }
+        }
+        i += 1
+    }
+
+    if last_stmt == NO_PAIR || !(ctx.tokens[last_stmt].kind is .Ident) || ctx.tokens[last_stmt].text(ctx.src) != "if" {
+        return
+    }
+    let brace = find_cond_brace(ctx, last_stmt + 1, block_close)
+    if brace == NO_PAIR || brace >= block_close {
+        return
+    }
+    let close = ctx.pair[brace]
+    if close == NO_PAIR || close >= block_close {
+        return
+    }
+    // Must be the final statement (no `else` branch and nothing after `close`).
+    if next_code(ctx.tokens, close) != block_close {
+        return
+    }
+
+    let body_lines = if ctx.tokens[close].line >= ctx.tokens[brace].line {
+        (ctx.tokens[close].line - ctx.tokens[brace].line) + 1
+    } else {
+        1
+    }
+
+    // Check if the condition is an `is` pattern bind (`if expr is .Some(x)` / `if expr is .Ok(x)`).
+    if cond_is_pattern_bind(ctx, last_stmt + 1, brace) {
+        if body_lines >= ctx.cfg.min_let_else_lines {
+            emit(
+                ctx,
+                .PreferLetElse,
+                ctx.tokens[last_stmt].line,
+                ctx.tokens[last_stmt].col,
+                2,
+                f.name,
+                "`if ... is <pattern>` wraps $body_lines lines at the end of `${f.name}`",
+                "prefer a Swift-style guard: `let <pattern> = <expr> else { $exit_kw }` to flatten nesting",
+                mut report,
+            )
+        }
+        return
+    }
+
+    // Otherwise, a large plain `if cond { ... }` wrapping the tail can be inverted to a guard!
+    if body_lines >= ctx.cfg.min_guard_lines {
+        emit(
+            ctx,
+            .EarlyReturnGuard,
+            ctx.tokens[last_stmt].line,
+            ctx.tokens[last_stmt].col,
+            2,
+            f.name,
+            "`if` block wraps the remaining $body_lines lines of `${f.name}`",
+            "invert the condition into an early guard (`if !<cond> { $exit_kw }`) to reduce nesting and cognitive complexity",
+            mut report,
+        )
+    }
+}
+
+/// Returns true if `tokens[lo..hi)` is a single pattern-binding `expr is .Variant(bind)` (no `&&`/`||`).
+priv fn cond_is_pattern_bind(ctx: LintCtx, lo: u64, hi: u64) -> bool {
+    let saw_is = false
+    let saw_bind = false
+    let i = lo
+    while i < hi {
+        let tok = ctx.tokens[i]
+        if tok.kind is .AmpAmp | .PipePipe {
+            return false
+        }
+        if tok.kind is .Ident && tok.text(ctx.src) == "is" {
+            saw_is = true
+        } else if saw_is && (tok.kind is .LParen | .LBrace) {
+            // Pattern has payload binders like `.Some(v)` or `.Ok(x)` or `.Node { a, b }`.
+            let m = ctx.pair[i]
+            if m != NO_PAIR && m < hi && next_code(ctx.tokens, i) < m {
+                let inner = next_code(ctx.tokens, i)
+                if inner != NO_PAIR && !(ctx.tokens[inner].kind is .DotDot) && ctx.tokens[inner].text(ctx.src) != "_" {
+                    saw_bind = true
+                }
+            }
+        }
+        i += 1
+    }
+    saw_is && saw_bind
+}
+
+/// Checks Blood style-guide canonical syntax: `.len` (without `()`) and `@attr(key = val)`.
+priv fn check_legacy_len_and_attrs(ctx: LintCtx, mut report: Report) {
+    let n = ctx.tokens.len()
+    let i: u64 = 0
+    while i < n {
+        let tok = ctx.tokens[i]
+
+        // 1. Legacy `.len` field access instead of `.len()` (skip struct field decls `len: u64` and struct lits `len: x`).
+        if tok.kind is .Dot && i + 1 < n && ctx.tokens[i + 1].kind is .Ident && ctx.tokens[i + 1].text(ctx.src) == "len" {
+            let after = next_code(ctx.tokens, i + 1)
+            let is_call = after != NO_PAIR && ctx.tokens[after].kind is .LParen
+            let is_assign = after != NO_PAIR && (ctx.tokens[after].kind is .Eq | .PlusEq | .MinusEq | .Colon)
+            if !is_call && !is_assign {
+                emit(
+                    ctx,
+                    .LegacyLenField,
+                    ctx.tokens[i + 1].line,
+                    ctx.tokens[i + 1].col,
+                    3,
+                    "",
+                    "legacy `.len` field spelling",
+                    "Blood's canonical spelling is `.len()` (per `docs/style.md`)",
+                    mut report,
+                )
+            }
+        }
+
+        // 2. Legacy `@attr(key = val)` instead of `@attr(key: val)`.
+        if tok.kind is .At {
+            let j = i + 1
+            while j < n && (ctx.tokens[j].kind is .Ident | .Dot) {
+                j += 1
+            }
+            if j < n && ctx.tokens[j].kind is .LParen {
+                let close = ctx.pair[j]
+                if close != NO_PAIR {
+                    let k = j + 1
+                    while k < close {
+                        if ctx.tokens[k].kind is .Eq {
+                            let prev = prev_code(ctx.tokens, k)
+                            if prev != NO_PAIR && ctx.tokens[prev].kind is .Ident {
+                                emit(
+                                    ctx,
+                                    .LegacyAttrEq,
+                                    ctx.tokens[k].line,
+                                    ctx.tokens[k].col,
+                                    1,
+                                    "",
+                                    "legacy `=` in attribute argument",
+                                    "use canonical `key: value` attribute syntax (per `docs/style.md`)",
+                                    mut report,
+                                )
+                            }
+                        }
+                        k += 1
+                    }
+                }
+            }
+        }
+
+        i += 1
+    }
+}
+
+/// Checks Blood style-guide declaration rules: `bare_visibility` and `abbreviated_type_name`.
+priv fn check_style_decls(ctx: LintCtx, mut report: Report) {
+    let n = ctx.tokens.len()
+    let i: u64 = 0
+    let brace_depth: u64 = 0
+    while i < n {
+        let tok = ctx.tokens[i]
+        if tok.kind is .LBrace {
+            brace_depth += 1
+        } else if tok.kind is .RBrace && brace_depth > 0 {
+            brace_depth -= 1
+        } else if brace_depth == 0 && tok.kind is .Ident {
+            let w = tok.text(ctx.src)
+            if w == "fn" || w == "struct" || w == "enum" || w == "trait" || w == "service" || w == "const" {
+                let prev = prev_code(ctx.tokens, i)
+                let has_vis = prev != NO_PAIR && ctx.tokens[prev].kind is .Ident && (
+                    ctx.tokens[prev].text(ctx.src) == "pub"
+                    || ctx.tokens[prev].text(ctx.src) == "priv"
+                    || ctx.tokens[prev].text(ctx.src) == "linear"
+                    || ctx.tokens[prev].text(ctx.src) == "extern"
+                )
+                let nxt = next_code(ctx.tokens, i)
+                let is_decl = nxt != NO_PAIR && ctx.tokens[nxt].kind is .Ident
+                if is_decl {
+                    let decl_name = ctx.tokens[nxt].text(ctx.src)
+                    if !has_vis && !ctx.is_test_file && decl_name != "main" {
+                        emit(
+                            ctx,
+                            .BareVisibility,
+                            tok.line,
+                            tok.col,
+                            w.len(),
+                            "",
+                            "top-level `$w $decl_name` omits explicit `pub` or `priv` visibility",
+                            "mark exports `pub` and internal helpers `priv` (Blood style guide)",
+                            mut report,
+                        )
+                    }
+                    if w == "struct" || w == "enum" || w == "trait" || w == "service" {
+                        check_banned_type_abbrev(ctx, w, decl_name, ctx.tokens[nxt], mut report)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn check_banned_type_abbrev(ctx: LintCtx, kind: view str, name: view str, tok: Token, mut report: Report) {
+    let reason = if name == "Opts" || name.ends_with("Opts") {
+        "spell out `Options` instead of `Opts`"
+    } else if name == "Cfg" || name.ends_with("Cfg") {
+        "spell out `Config` instead of `Cfg`"
+    } else if name == "Ctx" || name.ends_with("Ctx") {
+        "spell out `Context` instead of `Ctx`"
+    } else if name.ends_with("Ctrl") {
+        "spell out `Control` or `Controller` instead of `*Ctrl`"
+    } else if name.ends_with("Err") {
+        "spell out `Error` instead of `*Err` (`.Err` is reserved for `Result`)"
+    } else if name.starts_with("Safe") && name.len() > 4 {
+        "avoid `Safe*` prefix; use the domain noun + `raw_trusted` escape hatch"
+    } else if kind == "service" && name.ends_with("Service") {
+        "drop redundant `Service` suffix on `service` declaration (e.g. `service Fs`, not `FsService`)"
+    } else {
+        ""
+    }
+    if reason != "" {
+        emit(
+            ctx,
+            .AbbreviatedTypeName,
+            tok.line,
+            tok.col,
+            name.len(),
+            "",
+            "type name `$name` violates Blood style guide naming conventions",
+            reason,
+            mut report,
+        )
+    }
+}

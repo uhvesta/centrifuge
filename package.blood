@@ -1,0 +1,7 @@
+/// `centrifuge`: Clippy-style complexity, readability, and vertical-clarity linter for Blood.
+Package {
+    name: "centrifuge"
+    version: "0.1.0"
+    src: "."
+    entry: "centrifuge.main"
+}

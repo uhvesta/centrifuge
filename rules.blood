@@ -1,0 +1,559 @@
+/// Lint rule registry, severity/category model, tuneable configuration, findings, and suppressions.
+namespace centrifuge
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Category {
+    Complexity
+    Readability
+    Perf
+    Style
+    Correctness
+}
+
+pub fn Category.label(c: Category) -> str {
+    match c {
+        .Complexity => "complexity"
+        .Readability => "readability"
+        .Perf => "perf"
+        .Style => "style"
+        .Correctness => "correctness"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Severity {
+    Warning
+    Advice
+}
+
+pub fn Severity.label(s: Severity) -> str {
+    match s {
+        .Warning => "warning"
+        .Advice => "advice"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RuleId {
+    CyclomaticComplexity
+    CognitiveComplexity
+    ExcessiveNesting
+    TooManyArguments
+    TooManyLines
+    ComplexBooleanExpr
+    PreferLetElse
+    EarlyReturnGuard
+    NeedlessElse
+    SemicolonChain
+    DenseLine
+    InlineMultiBranchIf
+    InlineMatchBlock
+    WideStructLiteral
+    MagicNumber
+    LargeEnumVariant
+    StructFieldPadding
+    NoneEnumVariant
+    BareVisibility
+    AbbreviatedTypeName
+    LegacyLenField
+    LegacyAttrEq
+    CollapsibleIf
+    CollapsibleElseIf
+    BoolComparison
+    ManualCompoundAssign
+    RedundantReturn
+    LegacySemicolon
+    LegacyOptionVariant
+    EmptyBlock
+    MissingPubDoc
+    UnexplainedTodo
+}
+
+pub struct RuleSpec {
+    pub id: RuleId
+    pub code: str
+    pub category: Category
+    pub severity: Severity
+    pub pedantic: bool
+    pub summary: str
+}
+
+/// Returns the complete catalog of all 32 built-in centrifuge rules.
+pub fn all_rules() -> Vec<RuleSpec> {
+    [
+        RuleSpec {
+            id: .CyclomaticComplexity
+            code: "cyclomatic_complexity"
+            category: .Complexity
+            severity: .Warning
+            pedantic: false
+            summary: "function exceeds McCabe cyclomatic complexity threshold"
+        },
+        RuleSpec {
+            id: .CognitiveComplexity
+            code: "cognitive_complexity"
+            category: .Complexity
+            severity: .Warning
+            pedantic: false
+            summary: "function exceeds cognitive complexity threshold (rewards flat match, penalizes nesting)"
+        },
+        RuleSpec {
+            id: .ExcessiveNesting
+            code: "excessive_nesting"
+            category: .Complexity
+            severity: .Warning
+            pedantic: false
+            summary: "control-flow nesting exceeds maximum depth"
+        },
+        RuleSpec {
+            id: .TooManyArguments
+            code: "too_many_arguments"
+            category: .Complexity
+            severity: .Warning
+            pedantic: false
+            summary: "function takes too many parameters; group into Options/Config"
+        },
+        RuleSpec {
+            id: .TooManyLines
+            code: "too_many_lines"
+            category: .Complexity
+            severity: .Advice
+            pedantic: false
+            summary: "function body exceeds line budget"
+        },
+        RuleSpec {
+            id: .ComplexBooleanExpr
+            code: "complex_boolean_expr"
+            category: .Complexity
+            severity: .Advice
+            pedantic: false
+            summary: "boolean condition chains too many logical operators"
+        },
+        RuleSpec {
+            id: .PreferLetElse
+            code: "prefer_let_else"
+            category: .Readability
+            severity: .Warning
+            pedantic: false
+            summary: "long `if x is .Some(v) { ... }` at end of fn/loop; prefer Swift-style `let .Some(v) = x else { return }`"
+        },
+        RuleSpec {
+            id: .EarlyReturnGuard
+            code: "early_return_guard"
+            category: .Readability
+            severity: .Advice
+            pedantic: false
+            summary: "large `if cond { ... }` wraps remainder of function; invert to `if !cond { return }` guard"
+        },
+        RuleSpec {
+            id: .NeedlessElse
+            code: "needless_else"
+            category: .Readability
+            severity: .Advice
+            pedantic: false
+            summary: "`else` block after unconditional `return`/`break`/`continue`/`fail` adds unnecessary nesting"
+        },
+        RuleSpec {
+            id: .SemicolonChain
+            code: "semicolon_chain"
+            category: .Readability
+            severity: .Warning
+            pedantic: false
+            summary: "multiple semicolon-separated statements packed on one line"
+        },
+        RuleSpec {
+            id: .DenseLine
+            code: "dense_line"
+            category: .Readability
+            severity: .Advice
+            pedantic: false
+            summary: "code line exceeds readable column width (default: 120)"
+        },
+        RuleSpec {
+            id: .InlineMultiBranchIf
+            code: "inline_multi_branch_if"
+            category: .Readability
+            severity: .Warning
+            pedantic: false
+            summary: "multi-branch if/else if/else chain crammed onto a single line"
+        },
+        RuleSpec {
+            id: .InlineMatchBlock
+            code: "inline_match_block"
+            category: .Readability
+            severity: .Warning
+            pedantic: false
+            summary: "match arm packs a multi-statement block onto one line"
+        },
+        RuleSpec {
+            id: .WideStructLiteral
+            code: "wide_struct_literal"
+            category: .Readability
+            severity: .Advice
+            pedantic: false
+            summary: "single-line struct literal has too many fields; format vertically"
+        },
+        RuleSpec {
+            id: .MagicNumber
+            code: "magic_number"
+            category: .Readability
+            severity: .Advice
+            pedantic: true
+            summary: "unexplained numeric literal in expression; extract a named const"
+        },
+        RuleSpec {
+            id: .LargeEnumVariant
+            code: "large_enum_variant"
+            category: .Perf
+            severity: .Warning
+            pedantic: false
+            summary: "enum variant payload is much larger than sibling variants; box heavy payload with `Box<T>`"
+        },
+        RuleSpec {
+            id: .StructFieldPadding
+            code: "struct_field_padding"
+            category: .Perf
+            severity: .Advice
+            pedantic: false
+            summary: "struct field order wastes alignment padding; reorder by descending alignment"
+        },
+        RuleSpec {
+            id: .NoneEnumVariant
+            code: "none_enum_variant"
+            category: .Style
+            severity: .Warning
+            pedantic: false
+            summary: "custom enum declares `.None` (collides with `Option.None` per Blood style guide)"
+        },
+        RuleSpec {
+            id: .BareVisibility
+            code: "bare_visibility"
+            category: .Style
+            severity: .Advice
+            pedantic: false
+            summary: "top-level item lacks explicit `pub` or `priv` (Blood style guide)"
+        },
+        RuleSpec {
+            id: .AbbreviatedTypeName
+            code: "abbreviated_type_name"
+            category: .Style
+            severity: .Advice
+            pedantic: false
+            summary: "type/service uses banned abbreviation (`Opts`/`Cfg`/`Ctx`/`*Ctrl`/`*Err`/`Safe*`/`*Service`)"
+        },
+        RuleSpec {
+            id: .LegacyLenField
+            code: "legacy_len_field"
+            category: .Style
+            severity: .Advice
+            pedantic: false
+            summary: "legacy `.len` field access; Blood style guide prefers `.len()`"
+        },
+        RuleSpec {
+            id: .LegacyAttrEq
+            code: "legacy_attr_eq"
+            category: .Style
+            severity: .Advice
+            pedantic: false
+            summary: "legacy `@attr(key = val)`; Blood style guide prefers `@attr(key: val)`"
+        },
+        RuleSpec {
+            id: .CollapsibleIf
+            code: "collapsible_if"
+            category: .Style
+            severity: .Advice
+            pedantic: false
+            summary: "nested `if` with no `else` can collapse into `if a && b`"
+        },
+        RuleSpec {
+            id: .CollapsibleElseIf
+            code: "collapsible_else_if"
+            category: .Style
+            severity: .Advice
+            pedantic: false
+            summary: "`else { if ... }` can collapse into `else if ...`"
+        },
+        RuleSpec {
+            id: .BoolComparison
+            code: "bool_comparison"
+            category: .Correctness
+            severity: .Warning
+            pedantic: false
+            summary: "redundant comparison against `true` or `false`"
+        },
+        RuleSpec {
+            id: .ManualCompoundAssign
+            code: "manual_compound_assign"
+            category: .Style
+            severity: .Advice
+            pedantic: false
+            summary: "`x = x + y` can be simplified to `x += y`"
+        },
+        RuleSpec {
+            id: .RedundantReturn
+            code: "redundant_return"
+            category: .Style
+            severity: .Advice
+            pedantic: false
+            summary: "trailing `return` at the end of a function body is unnecessary"
+        },
+        RuleSpec {
+            id: .LegacySemicolon
+            code: "legacy_semicolon"
+            category: .Style
+            severity: .Advice
+            pedantic: false
+            summary: "unnecessary trailing semicolon (Blood omits trailing `;`)"
+        },
+        RuleSpec {
+            id: .LegacyOptionVariant
+            code: "legacy_option_variant"
+            category: .Style
+            severity: .Advice
+            pedantic: false
+            summary: "verbose `Option.Some { value: x }` can use `.Some(x)`"
+        },
+        RuleSpec {
+            id: .EmptyBlock
+            code: "empty_block"
+            category: .Correctness
+            severity: .Warning
+            pedantic: false
+            summary: "empty control-flow block with no comment explaining why"
+        },
+        RuleSpec {
+            id: .MissingPubDoc
+            code: "missing_pub_doc"
+            category: .Style
+            severity: .Advice
+            pedantic: true
+            summary: "public declaration is missing a `///` doc comment"
+        },
+        RuleSpec {
+            id: .UnexplainedTodo
+            code: "unexplained_todo"
+            category: .Style
+            severity: .Advice
+            pedantic: true
+            summary: "TODO/FIXME/HACK comment left in source"
+        },
+    ]
+}
+
+pub fn rule_spec(id: RuleId) -> RuleSpec {
+    let rules = all_rules()
+    for r in rules {
+        if r.id == id {
+            return r.clone()
+        }
+    }
+    rules[0].clone()
+}
+
+pub fn rule_by_code(code: str) -> Option<RuleId> {
+    for r in all_rules() {
+        if r.code == code {
+            return .Some(r.id)
+        }
+    }
+    .None
+}
+
+/// Tuneable thresholds, rule toggles, and filtering configuration (`centrifuge.json`).
+pub struct Config {
+    pub max_cyclomatic: u64 = 15
+    pub max_cognitive: u64 = 15
+    pub max_nesting: u64 = 4
+    pub max_arguments: u64 = 7
+    pub max_lines: u64 = 100
+    pub max_boolean_ops: u64 = 4
+    pub max_line_width: u64 = 120
+    pub max_inline_struct_fields: u64 = 4
+    pub min_let_else_lines: u64 = 4
+    pub min_guard_lines: u64 = 6
+    pub max_enum_variant_bytes: u64 = 64
+    pub enum_skew_ratio: u64 = 3
+    pub min_padding_savings: u64 = 8
+    pub pedantic: bool = false
+    pub ignore_tests: bool = false
+    pub allowed: Set<RuleId> = Set.new<RuleId>()
+    pub denied: Set<RuleId> = Set.new<RuleId>()
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+pub fn Config.is_enabled(cfg: Config, id: RuleId) -> bool {
+    if cfg.allowed.contains(id) {
+        return false
+    }
+    let spec = rule_spec(id)
+    if spec.pedantic && !cfg.pedantic && !cfg.denied.contains(id) {
+        return false
+    }
+    true
+}
+
+pub fn Config.effective_severity(cfg: Config, id: RuleId) -> Severity {
+    if cfg.denied.contains(id) {
+        return .Warning
+    }
+    rule_spec(id).severity
+}
+
+/// Parses a `centrifuge.json` config string on top of `Config.default()`.
+pub fn Config.from_json(text: str) -> Config fails { std.json.Bad } {
+    let cfg = Config.default()
+    let c = std.json.Cursor.new(text)
+    if (try c.field("max_cyclomatic")).ok() is .Some(v) { cfg.max_cyclomatic = v.as_u64()? }
+    if (try c.field("max_cognitive")).ok() is .Some(v) { cfg.max_cognitive = v.as_u64()? }
+    if (try c.field("max_nesting")).ok() is .Some(v) { cfg.max_nesting = v.as_u64()? }
+    if (try c.field("max_arguments")).ok() is .Some(v) { cfg.max_arguments = v.as_u64()? }
+    if (try c.field("max_lines")).ok() is .Some(v) { cfg.max_lines = v.as_u64()? }
+    if (try c.field("max_boolean_ops")).ok() is .Some(v) { cfg.max_boolean_ops = v.as_u64()? }
+    if (try c.field("max_line_width")).ok() is .Some(v) { cfg.max_line_width = v.as_u64()? }
+    if (try c.field("max_inline_struct_fields")).ok() is .Some(v) { cfg.max_inline_struct_fields = v.as_u64()? }
+    if (try c.field("min_let_else_lines")).ok() is .Some(v) { cfg.min_let_else_lines = v.as_u64()? }
+    if (try c.field("min_guard_lines")).ok() is .Some(v) { cfg.min_guard_lines = v.as_u64()? }
+    if (try c.field("max_enum_variant_bytes")).ok() is .Some(v) { cfg.max_enum_variant_bytes = v.as_u64()? }
+    if (try c.field("enum_skew_ratio")).ok() is .Some(v) { cfg.enum_skew_ratio = v.as_u64()? }
+    if (try c.field("min_padding_savings")).ok() is .Some(v) { cfg.min_padding_savings = v.as_u64()? }
+    if (try c.field("pedantic")).ok() is .Some(v) { cfg.pedantic = v.as_bool()? }
+    if (try c.field("ignore_tests")).ok() is .Some(v) { cfg.ignore_tests = v.as_bool()? }
+    if (try c.field("allow")).ok() is .Some(arr) {
+        let arr_cur = arr
+        while arr_cur.next_elem()? is .Some(item) {
+            let code = item.as_str()?
+            if rule_by_code(code) is .Some(r) {
+                let _ = cfg.allowed.insert(r)
+            }
+        }
+    }
+    if (try c.field("deny")).ok() is .Some(arr) {
+        let arr_cur = arr
+        while arr_cur.next_elem()? is .Some(item) {
+            let code = item.as_str()?
+            if rule_by_code(code) is .Some(r) {
+                let _ = cfg.denied.insert(r)
+            }
+        }
+    }
+    cfg
+}
+
+/// One lint diagnostic produced by `centrifuge`.
+@derive(Eq, Show)
+pub struct Finding {
+    pub rule: RuleId
+    pub severity: Severity
+    pub file: str
+    pub line: u64
+    pub col: u64
+    pub span_len: u64
+    pub function: str
+    pub message: str
+    pub hint: str
+    pub excerpt: str
+}
+
+/// Complexity metrics recorded for one function or test block.
+@derive(Eq, Show)
+pub struct FnMetric {
+    pub file: str
+    pub name: str
+    pub line: u64
+    pub lines: u64
+    pub args: u64
+    pub cyclomatic: u64
+    pub cognitive: u64
+    pub max_nesting: u64
+}
+
+/// Aggregated lint report across one or more files.
+pub struct Report {
+    pub files_scanned: u64 = 0
+    pub findings: Vec<Finding> = []
+    pub metrics: Vec<FnMetric> = []
+    pub layouts: Vec<LayoutMetric> = []
+}
+
+/// Parsed inline suppressions (`// centrifuge: allow(rule)` and `// centrifuge: allow-file(rule)`).
+pub struct Suppressions {
+    pub file_rules: Set<RuleId>
+    pub line_rules: Map<u64, Vec<RuleId>>
+}
+
+pub fn parse_suppressions(src: str, tokens: [Token]) -> Suppressions {
+    let file_rules = Set.new<RuleId>()
+    let line_rules = Map.new<u64, Vec<RuleId>>()
+    for tok in tokens {
+        if !(tok.kind is .LineComment) {
+            continue
+        }
+        let body = tok.text(src).trim()
+        if !body.starts_with("//") {
+            continue
+        }
+        let rest = body[2..body.len()].trim()
+        if !rest.starts_with("centrifuge:") {
+            continue
+        }
+        let directive = rest[11..rest.len()].trim()
+        if directive.starts_with("allow-file(") && directive.ends_with(")") {
+            let inner = directive[11..directive.len() - 1].clone()
+            for part in inner.split(",") {
+                let code = part.trim()
+                if code == "all" {
+                    for r in all_rules() {
+                        let _ = file_rules.insert(r.id)
+                    }
+                } else if rule_by_code(code) is .Some(r) {
+                    let _ = file_rules.insert(r)
+                }
+            }
+        } else if directive.starts_with("allow(") && directive.ends_with(")") {
+            let inner = directive[6..directive.len() - 1].clone()
+            let rules: Vec<RuleId> = []
+            for part in inner.split(",") {
+                let code = part.trim()
+                if code == "all" {
+                    for r in all_rules() {
+                        rules.push(r.id)
+                    }
+                } else if rule_by_code(code) is .Some(r) {
+                    rules.push(r)
+                }
+            }
+            if rules.len() > 0 {
+                add_line_rules(mut line_rules, tok.line, rules)
+                add_line_rules(mut line_rules, tok.line + 1, rules)
+            }
+        }
+    }
+    Suppressions { file_rules, line_rules }
+}
+
+priv fn add_line_rules(mut m: Map<u64, Vec<RuleId>>, line: u64, rules: [RuleId]) {
+    let existing = m.lookup(line) ?? []
+    for r in rules {
+        if !existing.contains(r) {
+            existing.push(r)
+        }
+    }
+    m.insert(line, move existing)
+}
+
+pub fn Suppressions.allows(sup: Suppressions, rule: RuleId, line: u64) -> bool {
+    if sup.file_rules.contains(rule) {
+        return true
+    }
+    if sup.line_rules.lookup(line) is .Some(list) {
+        for r in list {
+            if r == rule {
+                return true
+            }
+        }
+    }
+    false
+}

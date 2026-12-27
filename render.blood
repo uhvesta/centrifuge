@@ -1,0 +1,246 @@
+/// Human-readable Clippy-style diagnostics, complexity hotspot summary, rule table, and JSON output.
+namespace centrifuge
+
+/// Display options for human-readable diagnostic output.
+@derive(Copy, Eq, Show)
+pub struct RenderOptions {
+    pub summary: bool = false
+    pub layout: bool = false
+}
+
+/// Renders findings in Clippy-style human-readable format with source excerpts and hints.
+pub fn render_human(report: Report, opts: RenderOptions) -> str {
+    let show_summary = opts.summary
+    let show_layout = opts.layout
+    let out = std.bytes.Bytes.new()
+    let warnings: u64 = 0
+    let advices: u64 = 0
+
+    for f in report.findings {
+        let spec = rule_spec(f.rule)
+        match f.severity {
+            .Warning => warnings += 1
+            .Advice => advices += 1
+        }
+        out.push_str("${f.severity.label()}[${spec.code}]: ${f.message}\n")
+        out.push_str("  --> ${f.file}:${f.line}:${f.col} (${spec.category.label()})\n")
+        if f.excerpt != "" {
+            let line_str = "${f.line}"
+            let pad = spaces(line_str.len())
+            out.push_str("$pad |\n")
+            out.push_str("$line_str | ${f.excerpt}\n")
+            let caret_pad = spaces(if f.col > 0 { f.col - 1 } else { 0 })
+            let carets = repeat_char('^', if f.span_len > 40 { 40 } else { f.span_len })
+            out.push_str("$pad | $caret_pad$carets\n")
+        }
+        out.push_str("  = help: ${f.hint}\n\n")
+    }
+
+    if show_summary && report.metrics.len() > 0 {
+        render_hotspot_table(report.metrics, mut out)
+    }
+    if (show_layout || show_summary) && report.layouts.len() > 0 {
+        render_layout_table(report.layouts, mut out)
+    }
+
+    out.push_str("centrifuge: scanned ${report.files_scanned} file(s), ${report.metrics.len()} function(s) — $warnings warning(s), $advices advice(s)\n")
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Renders the largest enums and structs with estimated byte sizes and packing/boxing potential.
+priv fn render_layout_table(layouts: [LayoutMetric], mut out: std.bytes.Bytes) {
+    let sorted: Vec<LayoutMetric> = []
+    for l in layouts {
+        sorted.push(l.clone())
+    }
+    sorted.sort_by { a, b =>
+        if a.current_bytes > b.current_bytes {
+            .Less
+        } else if a.current_bytes < b.current_bytes {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out.push_str("Largest enums & structs (estimated 64-bit Blood layout):\n")
+    out.push_str("  SIZE    OPT     KIND    TYPE\n")
+    out.push_str("  ------  ------  ------  ----\n")
+    let limit = if sorted.len() < 15 { sorted.len() } else { 15 }
+    let i: u64 = 0
+    while i < limit {
+        let l = sorted[i]
+        let c1 = pad_left("${l.current_bytes}B", 6)
+        let c2 = pad_left("${l.optimal_bytes}B", 6)
+        let c3 = pad_right(l.kind, 6)
+        out.push_str("  $c1  $c2  $c3  ${l.name} (${l.file}:${l.line}) — ${l.detail}\n")
+        i += 1
+    }
+    out.push_str("\n")
+}
+
+/// Renders the top 15 complexity hotspots sorted by cognitive complexity (then cyclomatic).
+priv fn render_hotspot_table(metrics: [FnMetric], mut out: std.bytes.Bytes) {
+    let sorted: Vec<FnMetric> = []
+    for m in metrics {
+        sorted.push(m.clone())
+    }
+    sorted.sort_by { a, b =>
+        if a.cognitive > b.cognitive {
+            .Less
+        } else if a.cognitive < b.cognitive {
+            .Greater
+        } else if a.cyclomatic > b.cyclomatic {
+            .Less
+        } else if a.cyclomatic < b.cyclomatic {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out.push_str("Top complexity hotspots:\n")
+    out.push_str("  COG  CYC  NEST  LINES  ARGS  FUNCTION\n")
+    out.push_str("  ---  ---  ----  -----  ----  --------\n")
+    let limit = if sorted.len() < 15 { sorted.len() } else { 15 }
+    let i: u64 = 0
+    while i < limit {
+        let m = sorted[i]
+        let c1 = pad_left("${m.cognitive}", 3)
+        let c2 = pad_left("${m.cyclomatic}", 3)
+        let c3 = pad_left("${m.max_nesting}", 4)
+        let c4 = pad_left("${m.lines}", 5)
+        let c5 = pad_left("${m.args}", 4)
+        out.push_str("  $c1  $c2  $c3  $c4  $c5  ${m.name} (${m.file}:${m.line})\n")
+        i += 1
+    }
+    out.push_str("\n")
+}
+
+/// Renders the full catalog of all rules (`centrifuge --list-rules`).
+pub fn render_rules_table() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("RULE                      CATEGORY     DEFAULT   MODE      DESCRIPTION\n")
+    out.push_str("------------------------  -----------  --------  --------  -----------\n")
+    for r in all_rules() {
+        let c1 = pad_right(r.code, 24)
+        let c2 = pad_right(r.category.label(), 11)
+        let c3 = pad_right(r.severity.label(), 8)
+        let c4 = pad_right(if r.pedantic { "pedantic" } else { "default" }, 8)
+        out.push_str("$c1  $c2  $c3  $c4  ${r.summary}\n")
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Renders deterministic JSON output for CI and editor integration (`centrifuge --json`).
+pub fn render_json(report: Report) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"files_scanned\":${report.files_scanned},\"findings\":[")
+    let i: u64 = 0
+    while i < report.findings.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let f = report.findings[i]
+        let spec = rule_spec(f.rule)
+        out.push_str("{\"rule\":")
+        push_json_str(mut out, spec.code)
+        out.push_str(",\"category\":")
+        push_json_str(mut out, spec.category.label())
+        out.push_str(",\"severity\":")
+        push_json_str(mut out, f.severity.label())
+        out.push_str(",\"file\":")
+        push_json_str(mut out, f.file)
+        out.push_str(",\"line\":${f.line},\"col\":${f.col},\"function\":")
+        push_json_str(mut out, f.function)
+        out.push_str(",\"message\":")
+        push_json_str(mut out, f.message)
+        out.push_str(",\"hint\":")
+        push_json_str(mut out, f.hint)
+        out.push_byte('}')
+        i += 1
+    }
+    out.push_str("],\"metrics\":[")
+    let j: u64 = 0
+    while j < report.metrics.len() {
+        if j > 0 {
+            out.push_byte(',')
+        }
+        let m = report.metrics[j]
+        out.push_str("{\"file\":")
+        push_json_str(mut out, m.file)
+        out.push_str(",\"name\":")
+        push_json_str(mut out, m.name)
+        out.push_str(",\"line\":${m.line},\"lines\":${m.lines},\"args\":${m.args},\"cyclomatic\":${m.cyclomatic},\"cognitive\":${m.cognitive},\"max_nesting\":${m.max_nesting}}")
+        j += 1
+    }
+    out.push_str("],\"layouts\":[")
+    let k: u64 = 0
+    while k < report.layouts.len() {
+        if k > 0 {
+            out.push_byte(',')
+        }
+        let l = report.layouts[k]
+        out.push_str("{\"file\":")
+        push_json_str(mut out, l.file)
+        out.push_str(",\"kind\":")
+        push_json_str(mut out, l.kind)
+        out.push_str(",\"name\":")
+        push_json_str(mut out, l.name)
+        out.push_str(",\"line\":${l.line},\"current_bytes\":${l.current_bytes},\"optimal_bytes\":${l.optimal_bytes},\"detail\":")
+        push_json_str(mut out, l.detail)
+        out.push_byte('}')
+        k += 1
+    }
+    out.push_str("]}\n")
+    (try out.to_str()).ok() ?? "{}\n"
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bytes: [u8] = s
+    for b in bytes {
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn spaces(n: u64) -> str {
+    repeat_char(' ', n)
+}
+
+priv fn repeat_char(ch: u8, n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        b.push_byte(ch)
+        i += 1
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    "${spaces(width - s.len())}$s"
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    "$s${spaces(width - s.len())}"
+}

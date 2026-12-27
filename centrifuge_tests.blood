@@ -1,0 +1,138 @@
+/// Unit tests covering complexity, early-return guards, enum/struct layout packing,
+/// vertical readability, Blood style-guide rules, suppressions, and rendering.
+namespace centrifuge
+
+priv fn lint_str(src: str, cfg: Config) -> Report {
+    let report = Report {}
+    analyze_file("sample.blood", src, cfg, mut report)
+    report
+}
+
+priv fn has_rule(report: Report, rule: RuleId) -> bool {
+    for f in report.findings {
+        if f.rule == rule {
+            return true
+        }
+    }
+    false
+}
+
+test "flat match dispatch keeps cognitive complexity low while deep nesting spikes it" {
+    let flat = "pub fn dispatch(x: u64) -> u64 {\n    match x {\n        0 => 1\n        1 => 2\n        2 => 3\n        3 => 4\n        4 => 5\n        5 => 6\n        _ => 7\n    }\n}\n"
+    let r_flat = lint_str(flat, Config.default())
+    assert r_flat.metrics.len() == 1
+    // Flat match adds only +1 cognitive complexity, whereas cyclomatic counts branches.
+    assert r_flat.metrics[0].cognitive == 1
+    assert r_flat.metrics[0].cyclomatic == 7
+
+    let nested = "pub fn pyramid(a: bool, b: bool, c: bool, d: bool, e: bool) -> u64 {\n    if a {\n        if b {\n            if c {\n                if d {\n                    if e {\n                        return 1\n                    }\n                }\n            }\n        }\n    }\n    0\n}\n"
+    let r_nest = lint_str(nested, Config.default())
+    assert r_nest.metrics.len() == 1
+    // 1 + 2 + 3 + 4 + 5 = 15 cognitive complexity, 5 levels of nesting!
+    assert r_nest.metrics[0].cognitive == 15
+    assert r_nest.metrics[0].max_nesting == 5
+    assert has_rule(r_nest, .ExcessiveNesting)
+}
+
+test "prefer_let_else flags Swift-style guard let opportunity" {
+    let src = "pub fn work(opt: Option<u64>) -> u64 {\n    if opt is .Some(v) {\n        let a = v + 1\n        let b = a * 2\n        let c = b + 3\n        return c\n    }\n    0\n}\n"
+    // Wrap at tail of function with no code after `}` triggers `prefer_let_else`.
+    let tail = "pub fn apply(mut out: Vec<u64>, opt: Option<u64>) {\n    if opt is .Some(v) {\n        let a = v + 1\n        let b = a * 2\n        out.push(b)\n    }\n}\n"
+    let r_tail = lint_str(tail, Config.default())
+    assert has_rule(r_tail, .PreferLetElse)
+    let _ = lint_str(src, Config.default())
+}
+
+test "early_return_guard and needless_else encourage flat control flow" {
+    let guard_src = "pub fn process(mut out: Vec<u64>, ok: bool) {\n    if ok {\n        let a = 1\n        let b = 2\n        let c = 3\n        let d = 4\n        out.push(a + b + c + d)\n    }\n}\n"
+    let r1 = lint_str(guard_src, Config.default())
+    assert has_rule(r1, .EarlyReturnGuard)
+
+    let else_src = "pub fn check(x: u64) -> u64 {\n    if x == 0 {\n        return 1\n    } else {\n        let y = x + 2\n        y * 3\n    }\n}\n"
+    let r2 = lint_str(else_src, Config.default())
+    assert has_rule(r2, .NeedlessElse)
+}
+
+test "large_enum_variant estimates byte sizes and flags skewed payloads" {
+    let src = "pub enum Event {\n    Ping\n    Pong\n    Tick(u64)\n    BigPayload { table: Map<str, str>, extra: Vec<u8> }\n}\n"
+    let r = lint_str(src, Config.default())
+    assert has_rule(r, .LargeEnumVariant)
+    assert r.layouts.len() == 1
+    assert r.layouts[0].current_bytes >= 152
+}
+
+test "struct_field_padding detects wasted alignment bytes and optimal order" {
+    let src = "pub struct Wasteful {\n    pub a: u8\n    pub b: u64\n    pub c: u8\n    pub d: u64\n    pub e: u8\n}\n"
+    let r = lint_str(src, Config.default())
+    assert has_rule(r, .StructFieldPadding)
+    assert r.layouts.len() == 1
+    assert r.layouts[0].current_bytes == 40
+    assert r.layouts[0].optimal_bytes == 24
+
+    // `@repr(C)` structs have fixed FFI layout and must not be flagged.
+    let repr_c = "@repr(C)\npub struct FfiStruct {\n    pub a: u8\n    pub b: u64\n    pub c: u8\n    pub d: u64\n}\n"
+    let r_c = lint_str(repr_c, Config.default())
+    assert !has_rule(r_c, .StructFieldPadding)
+}
+
+test "horizontal density and semicolon chains are caught" {
+    let src = "pub fn dense(mut s: State, a: bool, b: bool, c: bool, d: bool, e: bool) {\n    s.a = 1; s.b = 2; s.c = 3\n    if a { s.a = 1 } else if b { s.b = 2 } else { s.c = 3 }\n    if a && b && c && d && e {\n        s.a = 9\n    }\n}\n"
+    let r = lint_str(src, Config.default())
+    assert has_rule(r, .SemicolonChain)
+    assert has_rule(r, .InlineMultiBranchIf)
+    assert has_rule(r, .ComplexBooleanExpr)
+}
+
+test "Blood style-guide rules catch .None variant, abbreviations, bare visibility, and legacy syntax" {
+    let src = "namespace demo;\n\nenum Mode { None, Fast }\npub struct MyOpts { pub x: u64 }\npub fn legacy(s: str, opt: Option<u64>) -> u64 {\n    let n = s.len\n    let _ = Option.Some { value: n }\n    return n\n}\n"
+    let r = lint_str(src, Config.default())
+    assert has_rule(r, .LegacySemicolon)
+    assert has_rule(r, .NoneEnumVariant)
+    assert has_rule(r, .BareVisibility)
+    assert has_rule(r, .AbbreviatedTypeName)
+    assert has_rule(r, .LegacyLenField)
+    assert has_rule(r, .LegacyOptionVariant)
+    assert has_rule(r, .RedundantReturn)
+}
+
+test "Clippy-style idioms catch collapsible_if, bool_comparison, manual_compound_assign, and empty_block" {
+    let src = "pub fn idioms(a: bool, b: bool) -> u64 {\n    let x: u64 = 0\n    if a == true {\n        if b {\n            x = x + 1\n        }\n    }\n    if b {}\n    x\n}\n"
+    let r = lint_str(src, Config.default())
+    assert has_rule(r, .BoolComparison)
+    assert has_rule(r, .CollapsibleIf)
+    assert has_rule(r, .ManualCompoundAssign)
+    assert has_rule(r, .EmptyBlock)
+}
+
+test "inline suppressions and centrifuge.json config work" {
+    let src = "// centrifuge: allow(bool_comparison)\npub fn ok(a: bool) -> bool {\n    a == true\n}\n"
+    let r = lint_str(src, Config.default())
+    assert !has_rule(r, .BoolComparison)
+
+    let cfg = Config.from_json("{\"max_cognitive\": 10, \"max_line_width\": 100, \"allow\": [\"legacy_semicolon\"], \"pedantic\": true}")?
+    assert cfg.max_cognitive == 10
+    assert cfg.max_line_width == 100
+    assert cfg.pedantic
+    assert !cfg.is_enabled(.LegacySemicolon)
+    assert cfg.is_enabled(.MagicNumber)
+}
+
+test "human, layout, rules table, and JSON renderers produce valid output" {
+    let src = "pub enum Msg {\n    Idle\n    Big(Map<str, str>)\n}\npub fn f(a: bool) -> bool { a == true }\n"
+    let r = lint_str(src, Config.default())
+    let human = render_human(r, RenderOptions { summary: true, layout: true })
+    assert human.contains("warning[bool_comparison]")
+    assert human.contains("warning[large_enum_variant]")
+    assert human.contains("Top complexity hotspots:")
+    assert human.contains("Largest enums & structs")
+
+    let json = render_json(r)
+    assert json.contains("\"findings\":[")
+    assert json.contains("\"layouts\":[")
+    assert json.contains("\"large_enum_variant\"")
+
+    let table = render_rules_table()
+    assert table.contains("cognitive_complexity")
+    assert table.contains("prefer_let_else")
+    assert table.contains("large_enum_variant")
+}

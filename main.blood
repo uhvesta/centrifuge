@@ -1,0 +1,278 @@
+/// CLI entry point for `centrifuge`: Clippy-style complexity & readability linter for Blood.
+namespace centrifuge
+
+pub const VERSION: str = "centrifuge 0.1.0"
+
+priv struct CliOpts {
+    json: bool = false
+    summary: bool = false
+    layout: bool = false
+    list_rules: bool = false
+    pedantic: bool = false
+    strict: bool = false
+    no_tests: bool = false
+    config_path: str = ""
+    max_cyclomatic: u64 = 0
+    max_cognitive: u64 = 0
+    max_nesting: u64 = 0
+    max_line_width: u64 = 0
+    allow_codes: Vec<str> = []
+    deny_codes: Vec<str> = []
+    show_help: bool = false
+    show_version: bool = false
+    paths: Vec<str> = []
+}
+
+priv fn help_text() -> str {
+    "centrifuge 0.1.0 — Clippy-style complexity & readability linter for Blood\n\n"
+        .concat("Usage:\n")
+        .concat("  centrifuge [OPTIONS] [PATH...]\n\n")
+        .concat("Options:\n")
+        .concat("  --summary             Show top complexity hotspots and layout size tables\n")
+        .concat("  --layout              Show estimated enum & struct sizes and packing savings\n")
+        .concat("  --json                Emit machine-readable JSON diagnostics and metrics\n")
+        .concat("  --list-rules          List all built-in lint rules and defaults\n")
+        .concat("  --pedantic            Enable pedantic rules (magic_number, missing_pub_doc, unexplained_todo)\n")
+        .concat("  --strict              Exit 1 on advice as well as warnings\n")
+        .concat("  --no-tests            Skip `*_tests.blood` files and `test` blocks\n")
+        .concat("  --allow RULE          Disable a rule by code (repeatable)\n")
+        .concat("  --deny RULE           Promote a rule to warning (repeatable)\n")
+        .concat("  --max-cyclomatic N    Override cyclomatic complexity limit (default: 15)\n")
+        .concat("  --max-cognitive N     Override cognitive complexity limit (default: 15)\n")
+        .concat("  --max-nesting N       Override max control-flow nesting depth (default: 4)\n")
+        .concat("  --max-line-width N    Override readable line width limit (default: 120)\n")
+        .concat("  --config PATH         Path to centrifuge.json config file\n")
+        .concat("  -h, --help            Show this help message\n")
+        .concat("  -V, --version         Show version\n")
+}
+
+priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
+    let opts = CliOpts {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+        } else if a == "-V" || a == "--version" {
+            opts.show_version = true
+        } else if a == "--json" {
+            opts.json = true
+        } else if a == "--summary" {
+            opts.summary = true
+        } else if a == "--layout" {
+            opts.layout = true
+        } else if a == "--list-rules" {
+            opts.list_rules = true
+        } else if a == "--pedantic" {
+            opts.pedantic = true
+        } else if a == "--strict" {
+            opts.strict = true
+        } else if a == "--no-tests" {
+            opts.no_tests = true
+        } else if a == "--allow" {
+            if i + 1 >= args.len() {
+                return .Err("missing rule code after --allow")
+            }
+            i += 1
+            opts.allow_codes.push(args[i].clone())
+        } else if a == "--deny" {
+            if i + 1 >= args.len() {
+                return .Err("missing rule code after --deny")
+            }
+            i += 1
+            opts.deny_codes.push(args[i].clone())
+        } else if a == "--max-cyclomatic" {
+            if i + 1 >= args.len() {
+                return .Err("missing number after --max-cyclomatic")
+            }
+            i += 1
+            opts.max_cyclomatic = (try std.num.parse_u64(args[i])).ok() ?? return .Err("invalid --max-cyclomatic: ${args[i]}")
+        } else if a == "--max-cognitive" {
+            if i + 1 >= args.len() {
+                return .Err("missing number after --max-cognitive")
+            }
+            i += 1
+            opts.max_cognitive = (try std.num.parse_u64(args[i])).ok() ?? return .Err("invalid --max-cognitive: ${args[i]}")
+        } else if a == "--max-nesting" {
+            if i + 1 >= args.len() {
+                return .Err("missing number after --max-nesting")
+            }
+            i += 1
+            opts.max_nesting = (try std.num.parse_u64(args[i])).ok() ?? return .Err("invalid --max-nesting: ${args[i]}")
+        } else if a == "--max-line-width" {
+            if i + 1 >= args.len() {
+                return .Err("missing number after --max-line-width")
+            }
+            i += 1
+            opts.max_line_width = (try std.num.parse_u64(args[i])).ok() ?? return .Err("invalid --max-line-width: ${args[i]}")
+        } else if a == "--config" {
+            if i + 1 >= args.len() {
+                return .Err("missing path after --config")
+            }
+            i += 1
+            opts.config_path = args[i].clone()
+        } else if a.starts_with("-") {
+            return .Err("unknown option: $a (try `centrifuge --help`)")
+        } else {
+            opts.paths.push(a.clone())
+        }
+        i += 1
+    }
+    .Ok(opts)
+}
+
+priv fn load_config(opts: CliOpts) -> Result<Config, str> needs { std.sys.Fs } {
+    let cfg = Config.default()
+    let cfg_path = if opts.config_path != "" {
+        opts.config_path.clone()
+    } else if std.sys.Fs.exists("centrifuge.json") ?? false {
+        "centrifuge.json"
+    } else {
+        ""
+    }
+    if cfg_path != "" {
+        let text = try { std.sys.Fs.read_text(cfg_path)? } catch {
+            std.sys.IoError { .. } => return .Err("cannot read config file: $cfg_path")
+            std.Malformed { .. } => return .Err("invalid UTF-8 in config file: $cfg_path")
+        }
+        cfg = try { Config.from_json(text)? } catch {
+            std.json.Bad { .. } => return .Err("invalid JSON in config file: $cfg_path")
+        }
+    }
+    if opts.pedantic {
+        cfg.pedantic = true
+    }
+    if opts.no_tests {
+        cfg.ignore_tests = true
+    }
+    if opts.max_cyclomatic > 0 {
+        cfg.max_cyclomatic = opts.max_cyclomatic
+    }
+    if opts.max_cognitive > 0 {
+        cfg.max_cognitive = opts.max_cognitive
+    }
+    if opts.max_nesting > 0 {
+        cfg.max_nesting = opts.max_nesting
+    }
+    if opts.max_line_width > 0 {
+        cfg.max_line_width = opts.max_line_width
+    }
+    for code in opts.allow_codes {
+        let .Some(r) = rule_by_code(code) else {
+            return .Err("unknown rule in --allow: $code (try `centrifuge --list-rules`)")
+        }
+        let _ = cfg.allowed.insert(r)
+    }
+    for code in opts.deny_codes {
+        let .Some(r) = rule_by_code(code) else {
+            return .Err("unknown rule in --deny: $code (try `centrifuge --list-rules`)")
+        }
+        let _ = cfg.denied.insert(r)
+    }
+    .Ok(cfg)
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == "build" || name == "target" || name == "node_modules"
+}
+
+priv fn collect_blood_files(root: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(root)).ok()
+    if entries is .None {
+        if root.ends_with(".blood") {
+            out.push(root.clone())
+        }
+        return
+    }
+    let .Some(list) = entries else { return }
+    for entry in list {
+        let name = entry.name
+        let child = std.path.join(root, name)
+        if entry.kind is .Dir {
+            if !should_skip_dir(name) {
+                collect_blood_files(child, mut out)
+            }
+        } else if name.ends_with(".blood") {
+            out.push(child)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli()
+    }
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let opts = match parse_cli(args) {
+        .Ok(o) => o
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("centrifuge: $msg")
+            return 2
+        }
+    }
+    if opts.show_help {
+        let _ = (try std.sys.Stdio.write_out(help_text())).ok()
+        return 0
+    }
+    if opts.show_version {
+        let _ = (try std.sys.Stdio.write_out("$VERSION\n")).ok()
+        return 0
+    }
+    if opts.list_rules {
+        let _ = (try std.sys.Stdio.write_out(render_rules_table())).ok()
+        return 0
+    }
+
+    let cfg = match load_config(opts) {
+        .Ok(c) => c
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("centrifuge: $msg")
+            return 2
+        }
+    }
+
+    let targets: Vec<str> = if opts.paths.len() == 0 { ["."] } else { opts.paths.clone() }
+    let files: Vec<str> = []
+    for t in targets {
+        collect_blood_files(t, mut files)
+    }
+    files.sort()
+
+    let report = Report {}
+    let read_errors: u64 = 0
+    for path in files {
+        let src = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("centrifuge: cannot read $path")
+                read_errors += 1
+                continue
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("centrifuge: invalid UTF-8 in $path")
+                read_errors += 1
+                continue
+            }
+        }
+        analyze_file(path, src, cfg, mut report)
+    }
+
+    let rendered = if opts.json {
+        render_json(report)
+    } else {
+        render_human(report, RenderOptions { summary: opts.summary, layout: opts.layout })
+    }
+    let _ = (try std.sys.Stdio.write_out(rendered)).ok()
+
+    if read_errors > 0 {
+        return 2
+    }
+    for f in report.findings {
+        if f.severity is .Warning || opts.strict {
+            return 1
+        }
+    }
+    0
+}
